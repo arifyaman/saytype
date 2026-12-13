@@ -1,5 +1,7 @@
 [env]
-LIBCLANG_PATH = "/usr/lib/llvm-18/lib"
+# bindgen (pipewire/sherpa-onnx) needs libclang. This machine has LLVM 21;
+# adjust if the system LLVM version changes (ls /usr/lib | grep llvm).
+LIBCLANG_PATH = "/usr/lib/llvm-21/lib"
 # clang (bindgen) does not search the GCC include dir for stdbool.h/stddef.h/
 # stdarg.h, so point it at the system GCC headers.
 BINDGEN_EXTRA_CLANG_ARGS = "-isystem /usr/lib/gcc/x86_64-linux-gnu/13/include"
