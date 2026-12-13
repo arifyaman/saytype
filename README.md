@@ -3,8 +3,8 @@
 Background speech-to-text dictation for GNOME.
 Toggle it with a hotkey, speak naturally, and your words get typed into
 whatever window has keyboard focus.
-A focus-free HUD pill (a GNOME Shell extension) appears below the top panel
-while dictating and shows the running transcript.
+A focus-free HUD pill (a GNOME Shell extension) appears near the mouse
+pointer while dictating and shows the running transcript.
 There is no per-app integration: text is injected as synthesized key events
 via ydotool, so it works in any application.
 
@@ -28,14 +28,21 @@ Each dictation session runs a pipeline inside the `saytype` daemon:
   It is a plain D-Bus client - no audio, no models.
   Because it is shell-stage artwork rather than a window, it never steals
   focus and behaves identically on X11 and Wayland.
-  While recording it shows a pill (mic + accumulated transcript); clicking
-  the pill toggles dictation.
+  While recording it shows a dim overlay plus a pill (mic + accumulated
+  transcript) that follows the pointer.
+  The whole HUD - overlay, pill, and the mid-dictation erase/undo arrow
+  keys - can be turned off from the settings window (see Model selection
+  below); dictation keeps working with it off, words still land in the
+  focused app.
 - **IPC**: the session D-Bus bus.
   Bus name `io.saytype.Dictate`, path `/io/saytype/Dictate`, interface
   `io.saytype.Dictate1`.
-  Methods `Toggle()` / `Stop()`; signals `StateChanged(String)`,
-  `PartialTranscribed(String)` (live hypothesis, streaming backend only) and
-  `SegmentTranscribed(String)`.
+  Methods `Toggle()` / `Stop()` / `EraseWord()` / `UndoErase()` /
+  `GetState()` / `GetBackend()` / `GetAvailableBackends()` /
+  `SetBackend(name)`; signals `StateChanged(String)`,
+  `PartialTranscribed(String)` (live hypothesis, streaming backend only),
+  `SegmentTranscribed(String)`, `TranscriptUpdated(String)` (the full
+  visible transcript the HUD renders verbatim), and `BackendChanged(String)`.
   The daemon always emits the final `SegmentTranscribed` before
   `StateChanged("Idle")`, and every stage of the stop path is bounded, so
   that final signal always arrives (a wedged capture thread cannot hang the
@@ -43,7 +50,7 @@ Each dictation session runs a pipeline inside the `saytype` daemon:
 
 ## Requirements
 
-- GNOME 46 (developed and tested on Ubuntu 24.04, X11 or Wayland)
+- GNOME 46 or 50 (X11 or Wayland)
 - A microphone set as the default audio input (check with `wpctl status`)
 - `ydotool` + `ydotoold` (installed by `scripts/setup-ydotool.sh`)
 - Models in `models/` (downloaded by `scripts/download-models.sh`); the location can be overridden with the `SAYTYPE_MODELS_DIR` environment variable
@@ -91,13 +98,32 @@ streaming, then Zipformer streaming, then Moonshine (batch).
 default; add `--zipformer`, `--moonshine` or `--all` to fetch the other
 backends.
 
-To force a backend, add `--asr <name>` to `ExecStart` in
-`~/.config/systemd/user/saytype.service` and run
+The easiest way to pick the model is the settings window - open it from
+the Extensions app, or run:
+
+```sh
+gnome-extensions prefs saytype@saytype.local
+```
+
+The **ASR model** dropdown lists only the backends actually installed
+under `models/`. A switch applies immediately when idle and persists
+across daemon restarts (`~/.config/saytype/config`); the daemon refuses
+a switch while a dictation session is recording (stop it first). The same
+window has a **HUD overlay** switch that turns the overlay, the pill, and
+the erase/undo arrow keys off entirely (dictation keeps typing into the
+focused app).
+
+To force a backend from the service instead, add `--asr <name>` to
+`ExecStart` in `~/.config/systemd/user/saytype.service` and run
 `systemctl --user daemon-reload && systemctl --user restart saytype`:
 
 - `auto` (default) - best available, in the order above
 - `streaming` - best streaming backend (Nemotron, then Zipformer)
-- `zipformer` / `moonshine` - force that specific backend
+- `nemotron` / `zipformer` / `moonshine` - force that specific backend
+
+Precedence at daemon start: an `--asr` flag beats the persisted settings
+choice, which beats `auto`; if the persisted backend is no longer
+installed, the daemon warns and falls back to `auto`.
 
 The streaming backends (Nemotron, Zipformer) give live typing: words land
 in the target app as they are recognized, and the HUD pill shows a live
@@ -122,6 +148,7 @@ After changing the extension, redeploy and restart the shell:
 
 ```sh
 node --check extension/saytype@saytype.local/extension.js
+node --check extension/saytype@saytype.local/prefs.js
 scripts/install-extension.sh
 ```
 

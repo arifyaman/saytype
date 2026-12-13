@@ -160,7 +160,7 @@ fn invalid_asr_value_exits_2_before_any_wav_or_model_work() {
         run_args(&["--transcribe", "--asr", "bogus", "does-not-matter.wav"]);
     assert_eq!(code, Some(2), "an invalid --asr value must exit 2");
     assert!(
-        stderr.contains("--asr expects auto, streaming, zipformer, or moonshine"),
+        stderr.contains("--asr expects auto, streaming, nemotron, zipformer, or moonshine"),
         "got: {stderr}"
     );
     assert!(
@@ -185,7 +185,7 @@ fn asr_flag_missing_or_empty_value_exits_2() {
             "a missing/empty --asr value must exit 2: {stderr}"
         );
         assert!(
-            stderr.contains("--asr expects auto, streaming, zipformer, or moonshine"),
+            stderr.contains("--asr expects auto, streaming, nemotron, zipformer, or moonshine"),
             "expected the value diagnostic, got: {stderr}"
         );
         assert!(
@@ -233,7 +233,7 @@ fn repeated_asr_flags_are_last_wins_not_a_usage_error() {
         "an invalid later --asr value must still exit 2: {stderr}"
     );
     assert!(
-        stderr.contains("--asr expects auto, streaming, zipformer, or moonshine"),
+        stderr.contains("--asr expects auto, streaming, nemotron, zipformer, or moonshine"),
         "got: {stderr}"
     );
 }

@@ -287,7 +287,11 @@ async fn run_with_stdin(cmd: &str, args: &[&str], input: &str) -> io::Result<()>
 /// no inter-key delay. ydotool 1.x takes raw evdev keycodes (`<code>:<down>`),
 /// not key names, and has no `--repeat`: BackSpace is keycode 14.
 fn backspace_args(n: u32) -> Vec<String> {
-    let mut args = vec!["key".to_string(), "--key-delay".to_string(), "0".to_string()];
+    let mut args = vec![
+        "key".to_string(),
+        "--key-delay".to_string(),
+        "0".to_string(),
+    ];
     for _ in 0..n {
         args.push("14:1".to_string());
         args.push("14:0".to_string());

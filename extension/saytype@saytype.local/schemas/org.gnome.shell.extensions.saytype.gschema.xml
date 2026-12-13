@@ -12,6 +12,18 @@
         the rest of the time.
       </description>
     </key>
+    <key name="overlay-enabled" type="b">
+      <default>true</default>
+      <summary>Show the dictation HUD</summary>
+      <description>
+        Shows the dim overlay and the transcript pill while dictating.
+        When off, dictation keeps working (words still get typed into
+        the focused app) but nothing is drawn on screen - and the
+        mid-dictation erase/undo arrow-key grabs are inactive too,
+        since there is no visible transcript to edit. Toggled live from
+        the extension's preferences window; no shell restart needed.
+      </description>
+    </key>
     <key name="undo-erase-keybinding" type="as">
       <default>["Right"]</default>
       <summary>Restore last erased word while dictating</summary>

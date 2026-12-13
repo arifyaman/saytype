@@ -31,6 +31,15 @@
 // cursor movement, etc.) the rest of the time; no mouse input is used.
 // Dictation itself is started/stopped with a separate custom hotkey.
 //
+// The whole HUD (dim overlay + pill + the erase/undo grabs) can be turned
+// off from the preferences window (`overlay-enabled`, applied live): with
+// it off nothing is drawn and no keys are grabbed - dictation keeps
+// working, words still land in the focused app, there is just no visible
+// transcript to edit (hence the grabs go with it). On connect the HUD
+// also queries GetState once, so a shell restart (or re-enabling the
+// overlay) in the middle of a session recovers the visible state instead
+// of waiting for the next StateChanged transition that may never come.
+//
 // ESM-first extension (GNOME 46): no `imports` module loader, no `Me`
 // global - Main comes from the shell's main.js module and the extension
 // dir from the Extension base class. API usage follows what gnome-shell
@@ -60,6 +69,9 @@ const SayTypeInterface = `
   <interface name="${INTERFACE_NAME}">
     <method name="EraseWord" />
     <method name="UndoErase" />
+    <method name="GetState">
+      <arg type="s" name="state" direction="out" />
+    </method>
     <signal name="StateChanged">
       <arg type="s" name="state" />
     </signal>
@@ -79,6 +91,7 @@ const MIC_ICON_SIZE = 20; // px, sized up with the bigger initial pill/text
 const OVERLAY_STYLE = 'background-color: rgba(0, 0, 0, 0.35);';
 const ERASE_KEYBINDING = 'erase-word-keybinding';
 const UNDO_KEYBINDING = 'undo-erase-keybinding';
+const OVERLAY_ENABLED_KEY = 'overlay-enabled';
 
 const PILL_STYLE = `
   background-color: rgba(28, 28, 30, 0.94);
@@ -101,6 +114,16 @@ SayTypeHUD.prototype = {
   _init(settings) {
     this._settings = settings;
     this._keybindingsActive = false;
+    // The whole HUD (overlay + pill + erase/undo grabs) is gated on this;
+    // applied live from the preferences window via the changed:: handler
+    // below. The actors are still created and added to the stage when it
+    // is off (they stay hidden), because `_resizePill` needs the pill to
+    // be on-stage - keeping one code path avoids a whole class of
+    // not-in-stage crashes on toggle.
+    this._overlayEnabled = settings.get_boolean(OVERLAY_ENABLED_KEY);
+    this._settingsConnId = settings.connect(
+      `changed::${OVERLAY_ENABLED_KEY}`,
+      () => this._setOverlayEnabled(settings.get_boolean(OVERLAY_ENABLED_KEY)));
     this._proxy = null;
     this._conns = [];
     this._nameConn = 0;
@@ -217,6 +240,18 @@ SayTypeHUD.prototype = {
       log('saytype-hud: daemon left the bus, hiding HUD');
       this._setState(false);
     });
+
+    // Recover the current state once on connect: a StateChanged emitted
+    // before we connected (shell restarted mid-session, or the overlay was
+    // turned off and back on during a session) is gone for good, so ask
+    // the daemon directly instead of waiting for a transition that may
+    // never come. Gated display logic inside `_setState` keeps this a
+    // no-op visually while the overlay is disabled.
+    proxy.GetStateAsync().then(state => {
+      this._setState(state === 'Recording');
+    }).catch(e => {
+      log(`saytype-hud: GetState failed (daemon running?): ${e.message}`);
+    });
   },
 
   destroy() {
@@ -236,6 +271,8 @@ SayTypeHUD.prototype = {
         }
       }
     }
+    if (this._settingsConnId)
+      this._settings.disconnect(this._settingsConnId);
     if (this._layoutConnId)
       global.display.disconnect(this._layoutConnId);
     if (this._repositionId)
@@ -258,20 +295,43 @@ SayTypeHUD.prototype = {
     this._transcript = '';
     this._updateLabel();
     if (recording) {
-      this._layoutOverlay();
-      this._overlay.show();
-      this._pill.show();
-      this._startPulse();
-      this._startTracking();
-      this._queueReposition();
-      this._addKeybindings();
+      // With the overlay disabled: still track the state (and the
+      // transcript, see `_setTranscript`) so re-enabling mid-session can
+      // show it immediately, but draw nothing and grab no keys.
+      if (this._overlayEnabled)
+        this._showHud();
     } else {
-      this._overlay.hide();
-      this._pill.hide();
-      this._stopPulse();
-      this._stopTracking();
-      this._removeKeybindings();
+      this._hideHud();
     }
+  },
+
+  // Live toggle from the preferences window (`overlay-enabled`).
+  _setOverlayEnabled(enabled) {
+    if (this._overlayEnabled === enabled)
+      return;
+    this._overlayEnabled = enabled;
+    if (enabled && this._recording)
+      this._showHud();
+    else if (!enabled)
+      this._hideHud();
+  },
+
+  _showHud() {
+    this._layoutOverlay();
+    this._overlay.show();
+    this._pill.show();
+    this._startPulse();
+    this._startTracking();
+    this._queueReposition();
+    this._addKeybindings();
+  },
+
+  _hideHud() {
+    this._overlay.hide();
+    this._pill.hide();
+    this._stopPulse();
+    this._stopTracking();
+    this._removeKeybindings();
   },
 
   // Grab the Left/Right arrow keys globally only while recording, so

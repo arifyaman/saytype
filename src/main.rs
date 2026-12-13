@@ -1,5 +1,6 @@
 mod asr;
 mod audio;
+mod config;
 mod daemon;
 mod injector;
 mod onnx;
@@ -9,7 +10,7 @@ mod vad;
 #[cfg(test)]
 mod testutil;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
@@ -67,7 +68,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn run_daemon(args: &[String]) {
-    let (rest, selection) = parse_asr_selection(args);
+    let (rest, cli_selection) = parse_asr_selection(args);
     let typing_mode = match parse_typing_mode(&rest) {
         Some(mode) => mode,
         None => {
@@ -87,11 +88,56 @@ fn run_daemon(args: &[String]) {
     let rt = runtime();
     rt.block_on(async move {
         init_logging();
+        // Startup backend precedence: explicit --asr flag > the choice
+        // persisted by the settings UI (~/.config/saytype/config) > auto.
+        let config_selection = config::config_path().and_then(|p| config::load_backend(&p));
+        let selection = resolve_startup_selection(&models, cli_selection, config_selection);
         if let Err(e) = daemon::run(&models, selection, typing_mode).await {
             tracing::error!("daemon failed: {e:?}");
             std::process::exit(1);
         }
     });
+}
+
+/// Resolve the backend the daemon starts with. An explicit `--asr` CLI
+/// flag wins as-is (a missing model there is the documented hard error).
+/// Otherwise the persisted config choice is used, with a graceful fallback
+/// to Auto when the chosen backend's models are no longer installed - a
+/// stale config line must not brick the daemon (and the settings UI can
+/// then simply offer the installed backends again). A *corrupt* model is
+/// a different matter: the presence scan passes, the load fails hard, and
+/// that error is the intended one (never silently downgrade past a broken
+/// download). With neither a flag nor a config choice: Auto.
+fn resolve_startup_selection(
+    models_dir: &Path,
+    cli: Option<asr::BackendSelection>,
+    config: Option<asr::BackendSelection>,
+) -> asr::BackendSelection {
+    use asr::BackendSelection as B;
+    if let Some(sel) = cli {
+        return sel;
+    }
+    let Some(sel) = config else {
+        return B::Auto;
+    };
+    let installed = asr::available_backends(models_dir);
+    let usable = match sel {
+        // Auto's chain ends at whatever exists; if nothing does, the load
+        // error is the right one (there is no fallback left either).
+        B::Auto => true,
+        B::Streaming => installed.contains(&B::Nemotron) || installed.contains(&B::Zipformer),
+        other => installed.contains(&other),
+    };
+    if usable {
+        sel
+    } else {
+        tracing::warn!(
+            "configured backend {:?} is no longer installed under {:?}; falling back to auto",
+            sel,
+            models_dir
+        );
+        B::Auto
+    }
 }
 
 /// Parse the typing-mode flags out of a daemon subcommand's remaining args
@@ -122,32 +168,31 @@ fn parse_typing_mode(args: &[String]) -> Option<daemon::TypingMode> {
 }
 
 /// Map a `--asr` value to its `BackendSelection`, or `None` for anything
-/// not a recognized backend name. Kept pure (no exit) so the value-mapping
-/// contract is unit-testable; the invalid-value error handling (message +
-/// exit) lives in `parse_asr_selection`, its only caller.
+/// not a recognized backend name. Delegates to the shared vocabulary
+/// (`BackendSelection::from_name`, the same names the settings UI and the
+/// persisted config use). Kept pure (no exit) so the value-mapping contract
+/// is unit-testable; the invalid-value error handling (message + exit)
+/// lives in `parse_asr_selection`, its only caller.
 fn parse_asr_value(value: &str) -> Option<asr::BackendSelection> {
-    match value {
-        "streaming" => Some(asr::BackendSelection::Streaming),
-        "zipformer" => Some(asr::BackendSelection::Zipformer),
-        "moonshine" => Some(asr::BackendSelection::Moonshine),
-        "auto" => Some(asr::BackendSelection::Auto),
-        _ => None,
-    }
+    asr::BackendSelection::from_name(value)
 }
 
-/// Parse `--asr <auto|streaming|zipformer|moonshine>` out of a subcommand's
-/// args, returning the remaining positional args and the selection.
-fn parse_asr_selection(args: &[String]) -> (Vec<String>, asr::BackendSelection) {
+/// Parse `--asr <auto|streaming|nemotron|zipformer|moonshine>` out of a
+/// subcommand's args, returning the remaining positional args and the
+/// selection (`None` when the flag is absent - the daemon resolves that
+/// against the persisted config in `resolve_startup_selection`; the offline
+/// checks just default to auto).
+fn parse_asr_selection(args: &[String]) -> (Vec<String>, Option<asr::BackendSelection>) {
     let mut rest = Vec::new();
-    let mut selection = asr::BackendSelection::Auto;
+    let mut selection = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--asr" {
             i += 1;
             selection = match args.get(i).map(String::as_str).and_then(parse_asr_value) {
-                Some(sel) => sel,
+                Some(sel) => Some(sel),
                 None => {
-                    eprintln!("--asr expects auto, streaming, zipformer, or moonshine");
+                    eprintln!("--asr expects auto, streaming, nemotron, zipformer, or moonshine");
                     std::process::exit(2);
                 }
             };
@@ -165,6 +210,10 @@ fn parse_asr_selection(args: &[String]) -> (Vec<String>, asr::BackendSelection) 
 /// model load.
 fn run_transcribe(args: &[String]) {
     let (rest, selection) = parse_asr_selection(args);
+    // Offline checks are explicit developer commands: no flag means auto
+    // (the persisted UI choice belongs to the daemon, see
+    // resolve_startup_selection).
+    let selection = selection.unwrap_or(asr::BackendSelection::Auto);
     if rest.is_empty() {
         eprintln!(
             "usage: saytype --transcribe [--asr auto|streaming|zipformer|moonshine] <file.wav>"
@@ -331,6 +380,8 @@ fn run_paste_test(args: &[String]) {
 /// read and validated (exists, 16 kHz) before the models load.
 fn run_stream_test(args: &[String]) {
     let (rest, selection) = parse_asr_selection(args);
+    // Same as --transcribe: offline check, no flag means auto.
+    let selection = selection.unwrap_or(asr::BackendSelection::Auto);
     if rest.is_empty() {
         eprintln!("usage: saytype --stream-test [--asr streaming] <file.wav>");
         std::process::exit(2);
@@ -425,9 +476,11 @@ fn main() {
                     \t                  offline streaming replay: partials + committed finals\n  \
                     saytype --paste-test <text>\n  \
                     \t                  offline injector check: clipboard set + ydotool paste\n\n\
-                    <sel> = auto | streaming | zipformer | moonshine\n  \
+                    <sel> = auto | streaming | nemotron | zipformer | moonshine\n  \
                     \t      auto = best available (nemotron > zipformer > moonshine)\n  \
-                    \t      streaming = best streaming backend (nemotron > zipformer)\n\n\
+                    \t      streaming = best streaming backend (nemotron > zipformer)\n  \
+                    \t      the daemon without --asr also reads the model chosen in\n  \
+                    \t      the HUD preferences (~/.config/saytype/config), else auto\n\n\
                     typing mode (default: deferred - nothing is typed into the target\n  \
                     app until the session stops; erase/undo only affect the HUD while\n  \
                     recording, so they never touch a real app's live buffer):\n  \
@@ -548,6 +601,10 @@ mod asr_selection_tests {
             Some(asr::BackendSelection::Streaming)
         );
         assert_eq!(
+            parse_asr_value("nemotron"),
+            Some(asr::BackendSelection::Nemotron)
+        );
+        assert_eq!(
             parse_asr_value("zipformer"),
             Some(asr::BackendSelection::Zipformer)
         );
@@ -565,7 +622,7 @@ mod asr_selection_tests {
             "STREAMING",
             "auto ",
             " streaming",
-            "nemotron",
+            "Nemotron",
             "vad",
             "auto/streaming",
         ] {
@@ -581,14 +638,17 @@ mod asr_selection_tests {
     fn parse_asr_selection_extracts_selection_and_keeps_positionals() {
         let args: Vec<String> = vec!["--asr".into(), "streaming".into(), "file.wav".into()];
         let (rest, selection) = parse_asr_selection(&args);
-        assert_eq!(selection, asr::BackendSelection::Streaming);
+        assert_eq!(selection, Some(asr::BackendSelection::Streaming));
         assert_eq!(rest, vec!["file.wav".to_string()]);
     }
 
     #[test]
-    fn parse_asr_selection_defaults_to_auto_when_flag_absent() {
+    fn parse_asr_selection_is_none_when_flag_absent() {
+        // The daemon resolves None against the persisted config (and then
+        // auto); the offline checks default to auto. Parsing itself must
+        // not bake in either default.
         let (rest, selection) = parse_asr_selection(&[]);
-        assert_eq!(selection, asr::BackendSelection::Auto);
+        assert_eq!(selection, None);
         assert!(rest.is_empty());
     }
 
@@ -605,7 +665,7 @@ mod asr_selection_tests {
             "file.wav".into(),
         ];
         let (rest, selection) = parse_asr_selection(&args);
-        assert_eq!(selection, asr::BackendSelection::Moonshine);
+        assert_eq!(selection, Some(asr::BackendSelection::Moonshine));
         assert_eq!(rest, vec!["file.wav".to_string()]);
 
         let args: Vec<String> = vec![
@@ -616,7 +676,121 @@ mod asr_selection_tests {
             "file.wav".into(),
         ];
         let (rest, selection) = parse_asr_selection(&args);
-        assert_eq!(selection, asr::BackendSelection::Auto);
+        assert_eq!(selection, Some(asr::BackendSelection::Auto));
         assert_eq!(rest, vec!["file.wav".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod startup_selection_tests {
+    use super::*;
+    use std::fs;
+
+    /// Create a models dir populated with fake (empty-file) model sets for
+    /// the named backends ("nemotron"/"zipformer"/"moonshine"). The
+    /// detection helpers only check filenames, so no real models needed.
+    fn fake_models(dirs: &[&str]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in dirs {
+            let dir = match *name {
+                "nemotron" => tmp
+                    .path()
+                    .join("sherpa-onnx-nemotron-speech-streaming-en-0.6b"),
+                "zipformer" => tmp
+                    .path()
+                    .join("sherpa-onnx-streaming-zipformer-en-2023-06-26"),
+                "moonshine" => tmp.path().join("sherpa-onnx-moonshine-tiny-en"),
+                other => panic!("unknown fake backend {other}"),
+            };
+            fs::create_dir_all(&dir).unwrap();
+            let files: &[&str] = match *name {
+                "nemotron" => &[
+                    "encoder.int8.onnx",
+                    "decoder.int8.onnx",
+                    "joiner.int8.onnx",
+                    "tokens.txt",
+                ],
+                "zipformer" => &[
+                    "encoder-epoch-99-avg-1.onnx",
+                    "decoder-epoch-99-avg-1.onnx",
+                    "joiner-epoch-99-avg-1.onnx",
+                    "tokens.txt",
+                ],
+                _ => &[
+                    "encoder_model.ort",
+                    "decoder_model_merged.ort",
+                    "tokens.txt",
+                ],
+            };
+            for f in files {
+                fs::write(dir.join(f), b"").unwrap();
+            }
+        }
+        tmp
+    }
+
+    use asr::BackendSelection as B;
+
+    #[test]
+    fn cli_flag_wins_over_config() {
+        // The flag is explicit, on-purpose intent: it is honored even when
+        // the config disagrees (and even when the flag's model is missing -
+        // that is the documented hard error, not a silent fallback).
+        let models = fake_models(&["nemotron"]);
+        let got = resolve_startup_selection(models.path(), Some(B::Zipformer), Some(B::Moonshine));
+        assert_eq!(got, B::Zipformer);
+        let got = resolve_startup_selection(models.path(), Some(B::Auto), None);
+        assert_eq!(got, B::Auto);
+    }
+
+    #[test]
+    fn config_choice_is_used_when_installed() {
+        let models = fake_models(&["nemotron", "moonshine"]);
+        assert_eq!(
+            resolve_startup_selection(models.path(), None, Some(B::Nemotron)),
+            B::Nemotron
+        );
+        assert_eq!(
+            resolve_startup_selection(models.path(), None, Some(B::Moonshine)),
+            B::Moonshine
+        );
+        // Auto/Streaming pass through (their chains self-resolve at load).
+        assert_eq!(
+            resolve_startup_selection(models.path(), None, Some(B::Streaming)),
+            B::Streaming
+        );
+        assert_eq!(
+            resolve_startup_selection(models.path(), None, Some(B::Auto)),
+            B::Auto
+        );
+    }
+
+    #[test]
+    fn config_choice_missing_from_models_falls_back_to_auto() {
+        // The chosen backend's dir was removed: the daemon must still
+        // start (on auto), not brick on a stale config line.
+        let models = fake_models(&["nemotron"]);
+        assert_eq!(
+            resolve_startup_selection(models.path(), None, Some(B::Moonshine)),
+            B::Auto
+        );
+        // Streaming with no streaming model installed also falls back
+        // (its chain would dead-end).
+        let only_ms = fake_models(&["moonshine"]);
+        assert_eq!(
+            resolve_startup_selection(only_ms.path(), None, Some(B::Streaming)),
+            B::Auto
+        );
+    }
+
+    #[test]
+    fn no_flag_no_config_is_auto() {
+        let models = fake_models(&[]);
+        assert_eq!(
+            resolve_startup_selection(models.path(), None, None),
+            B::Auto
+        );
+        // Auto survives an empty models dir too: the load error from
+        // Engine::load is the right one, not a resolution fallback.
     }
 }

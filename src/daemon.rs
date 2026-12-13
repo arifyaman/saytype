@@ -25,7 +25,9 @@
 //! All state/signal transitions are reported to D-Bus through `EngineEvent`s,
 //! pumped by the daemon task that owns the `SignalContext`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -34,6 +36,7 @@ use zbus::{interface, SignalContext};
 
 use crate::asr::{Asr, AsrKind, BackendSelection};
 use crate::audio::{self, CaptureHandle};
+use crate::config;
 use crate::injector;
 use crate::transcript::Transcript;
 use crate::vad::{AudioRing, Vad, VadConfig, POST_PAD_MS, PRE_PAD_MS};
@@ -53,6 +56,9 @@ pub enum EngineEvent {
     /// The full visible transcript (committed finals plus the live partial,
     /// mid-dictation erasures applied) that the HUD shows verbatim.
     TranscriptUpdated(String),
+    /// The ASR backend selection changed (a `SetBackend` D-Bus call from
+    /// the settings UI succeeded). Carries the new selection name.
+    BackendChanged(String),
 }
 
 /// Text produced by the ASR half of the pipeline, consumed by the injector.
@@ -76,13 +82,43 @@ enum InjectorInput {
     Undo,
 }
 
-/// Commands sent from the D-Bus methods to the engine loop.
-#[derive(Debug, Clone, Copy)]
+/// Commands sent from the D-Bus methods to the engine loop. Not `Clone`/
+/// `Copy` since `SetBackend` carries a single-use reply sender.
+#[derive(Debug)]
 pub enum EngineCmd {
     Toggle,
     Stop,
     Erase,
     Undo,
+    /// Switch the ASR backend (settings UI model picker). The engine loop
+    /// answers via `reply` once the swap is done or failed, so the D-Bus
+    /// caller gets the outcome synchronously. A switch while recording is
+    /// rejected here (never queued): the running pipeline holds the current
+    /// model and its decode state.
+    SetBackend {
+        selection: BackendSelection,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+/// State shared between the D-Bus interface and the engine loop: the
+/// current backend selection (what `GetBackend` reports) and whether a
+/// session is recording (what `GetState` reports). The engine loop is the
+/// only writer; the D-Bus methods only read, so these getters never need
+/// an engine round-trip (and never block behind a long `stop()` drain).
+#[derive(Debug)]
+pub struct SharedState {
+    selection: Mutex<BackendSelection>,
+    recording: AtomicBool,
+}
+
+impl SharedState {
+    pub fn new(selection: BackendSelection) -> Self {
+        Self {
+            selection: Mutex::new(selection),
+            recording: AtomicBool::new(false),
+        }
+    }
 }
 
 /// Minimum gap between two accepted `Toggle()` calls. GNOME custom
@@ -100,7 +136,12 @@ const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(350);
 
 pub struct Dictate {
     cmd_tx: mpsc::UnboundedSender<EngineCmd>,
-    last_toggle: std::sync::Mutex<Option<std::time::Instant>>,
+    last_toggle: Mutex<Option<std::time::Instant>>,
+    /// Shared with the engine loop (see [`SharedState`]).
+    state: Arc<SharedState>,
+    /// The models dir the engine loaded from, for the
+    /// `GetAvailableBackends` scan.
+    models_dir: PathBuf,
 }
 
 /// D-Bus interface. The methods must not do real work here: zbus dispatches
@@ -139,6 +180,78 @@ impl Dictate {
         let _ = self.cmd_tx.send(EngineCmd::Undo);
     }
 
+    /// Whether a dictation session is currently running ("Recording" /
+    /// "Idle"). The HUD queries this on connect, so a shell restart (or a
+    /// HUD re-enable after the overlay was turned off) mid-session
+    /// recovers the visible state instead of waiting for the next
+    /// StateChanged transition.
+    async fn get_state(&self) -> String {
+        if self.state.recording.load(Ordering::Relaxed) {
+            "Recording".to_string()
+        } else {
+            "Idle".to_string()
+        }
+    }
+
+    /// The backend selection in effect: what `SetBackend` last set, or the
+    /// startup default. Reported as the selection name ("auto",
+    /// "nemotron", ...), not the resolved concrete backend - an "auto"
+    /// that resolved to Nemotron is still "auto".
+    async fn get_backend(&self) -> String {
+        self.state
+            .selection
+            .lock()
+            .expect("selection mutex poisoned")
+            .as_str()
+            .to_string()
+    }
+
+    /// The backends the settings UI may offer: "auto" first, then the
+    /// concrete backends with models installed under the models dir, in
+    /// preference order. A fresh existence scan per call (cheap, no model
+    /// is opened): models installed while the daemon runs show up at once.
+    async fn get_available_backends(&self) -> Vec<String> {
+        let mut out = vec![BackendSelection::Auto.as_str().to_string()];
+        out.extend(
+            crate::asr::available_backends(&self.models_dir)
+                .into_iter()
+                .map(|sel| sel.as_str().to_string()),
+        );
+        out
+    }
+
+    /// Switch the ASR backend (settings UI model picker). Fails when the
+    /// name is unknown, when a session is recording (stop it first - the
+    /// switch is rejected, never queued), or when the chosen model cannot
+    /// be loaded (missing or corrupt); on any failure the engine keeps the
+    /// old backend. Success is persisted for the next daemon start and
+    /// announced via `BackendChanged`.
+    async fn set_backend(&self, name: String) -> std::result::Result<(), zbus::fdo::Error> {
+        let selection = BackendSelection::from_name(&name).ok_or_else(|| {
+            zbus::fdo::Error::InvalidArgs(format!(
+                "unknown backend {name:?}; expected auto, streaming, nemotron, zipformer, or moonshine"
+            ))
+        })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCmd::SetBackend {
+                selection,
+                reply: reply_tx,
+            })
+            .map_err(|_| zbus::fdo::Error::Failed("the engine loop is gone".into()))?;
+        // The engine loop answers once the swap is done (the model load
+        // itself is bounded: it runs in spawn_blocking). Awaiting the
+        // oneshot here is safe off the tokio runtime - a channel poll
+        // needs no runtime context (unlike spawn/time, gotcha #1).
+        match reply_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(zbus::fdo::Error::Failed(msg)),
+            Err(_) => Err(zbus::fdo::Error::Failed(
+                "the engine loop dropped the reply".into(),
+            )),
+        }
+    }
+
     #[zbus(signal)]
     async fn state_changed(ctxt: &SignalContext<'_>, state: String) -> zbus::Result<()>;
 
@@ -150,19 +263,32 @@ impl Dictate {
 
     #[zbus(signal)]
     async fn transcript_updated(ctxt: &SignalContext<'_>, text: String) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn backend_changed(ctxt: &SignalContext<'_>, backend: String) -> zbus::Result<()>;
 }
 
 impl Dictate {
-    pub fn new(cmd_tx: mpsc::UnboundedSender<EngineCmd>) -> Self {
+    pub fn new(
+        cmd_tx: mpsc::UnboundedSender<EngineCmd>,
+        state: Arc<SharedState>,
+        models_dir: PathBuf,
+    ) -> Self {
         Self {
             cmd_tx,
-            last_toggle: std::sync::Mutex::new(None),
+            last_toggle: Mutex::new(None),
+            state,
+            models_dir,
         }
     }
 }
 
 /// Sequentially process engine commands on the tokio runtime.
-async fn engine_loop(mut engine: Engine, mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>) {
+async fn engine_loop(
+    mut engine: Engine,
+    mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>,
+    state: Arc<SharedState>,
+) {
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             EngineCmd::Toggle => {
@@ -171,17 +297,51 @@ async fn engine_loop(mut engine: Engine, mut cmd_rx: mpsc::UnboundedReceiver<Eng
                 } else if let Err(e) = engine.start().await {
                     tracing::error!("failed to start dictation: {e:?}");
                 }
+                state
+                    .recording
+                    .store(engine.is_recording(), Ordering::Relaxed);
             }
-            EngineCmd::Stop => engine.stop().await,
+            EngineCmd::Stop => {
+                engine.stop().await;
+                state.recording.store(false, Ordering::Relaxed);
+            }
             EngineCmd::Erase => engine.erase_last().await,
             EngineCmd::Undo => engine.undo_last().await,
+            EngineCmd::SetBackend { selection, reply } => {
+                let result = engine.set_backend(selection).await;
+                if let Err(e) = &result {
+                    tracing::warn!("backend switch to {} failed: {e:#}", selection.as_str());
+                } else {
+                    // Publish where GetBackend reads, persist for the next
+                    // daemon start, and announce to any listener (prefs
+                    // windows keep in sync via BackendChanged).
+                    *state.selection.lock().expect("selection mutex poisoned") = selection;
+                    match config::config_path() {
+                        Some(path) => {
+                            if let Err(e) = config::save_backend(&path, selection) {
+                                tracing::warn!("could not persist the backend selection to {path:?}: {e}");
+                            }
+                        }
+                        None => tracing::warn!(
+                            "no config path (HOME/XDG_CONFIG_HOME unset?); the backend selection was not persisted"
+                        ),
+                    }
+                    let _ = engine
+                        .events
+                        .send(EngineEvent::BackendChanged(selection.as_str().to_string()));
+                }
+                let _ = reply.send(result.map(|()| ()).map_err(|e| format!("{e:#}")));
+            }
         }
     }
 }
 
 pub struct Engine {
     vad_config: VadConfig,
-    asr: std::sync::Arc<Asr>,
+    /// The models dir the ASR was loaded from, and [`Engine::set_backend`]
+    /// reloads from.
+    models_dir: PathBuf,
+    asr: Arc<Asr>,
     events: mpsc::UnboundedSender<EngineEvent>,
     /// How/when transcribed text reaches the target app (default
     /// `Deferred`; see [`TypingMode`]).
@@ -279,7 +439,8 @@ impl Engine {
 
         Ok(Self {
             vad_config: VadConfig::from_models_dir(models_dir),
-            asr: std::sync::Arc::new(asr),
+            models_dir: models_dir.to_path_buf(),
+            asr: Arc::new(asr),
             events,
             typing_mode,
             session: None,
@@ -288,6 +449,33 @@ impl Engine {
 
     pub fn is_recording(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Switch the ASR backend (the settings UI's model picker). Only
+    /// allowed while idle: a running session's pipeline holds the current
+    /// model and its decode state, so a mid-session swap is rejected - the
+    /// caller (the prefs UI) shows the error and the user stops the
+    /// session first (Option A: reject, never queue). The new model is
+    /// fully loaded before the swap, so a failed load (missing/corrupt
+    /// model) leaves the engine on the old backend.
+    pub async fn set_backend(&mut self, selection: BackendSelection) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_recording(),
+            "cannot switch the ASR model while recording; stop the session first"
+        );
+        let dir = self.models_dir.clone();
+        let asr = tokio::task::spawn_blocking(move || -> Result<Asr> {
+            let start = std::time::Instant::now();
+            let asr = Asr::new(&dir, 4, selection)
+                .with_context(|| format!("loading ASR model from {dir:?}"))?;
+            tracing::info!("ASR model reloaded in {:?}", start.elapsed());
+            Ok(asr)
+        })
+        .await
+        .context("ASR load task panicked")?
+        .context("loading ASR model")?;
+        self.asr = Arc::new(asr);
+        Ok(())
     }
 
     /// Erase the last visible word of the running session (left mouse
@@ -819,9 +1007,13 @@ pub async fn run(
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<EngineEvent>();
     let engine = Engine::load(models_dir, events_tx, selection, typing_mode).await?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
+    // Shared with the engine loop: the current selection + the recording
+    // flag the D-Bus getters (GetBackend/GetState) read without a
+    // round-trip.
+    let state = Arc::new(SharedState::new(selection));
 
     // The engine loop owns the Engine and runs on this tokio runtime.
-    tokio::spawn(engine_loop(engine, cmd_rx));
+    tokio::spawn(engine_loop(engine, cmd_rx, state.clone()));
 
     let conn = zbus::Connection::session()
         .await
@@ -831,7 +1023,10 @@ pub async fn run(
         .context("requesting bus name")?;
 
     conn.object_server()
-        .at(OBJECT_PATH, Dictate::new(cmd_tx))
+        .at(
+            OBJECT_PATH,
+            Dictate::new(cmd_tx, state, models_dir.to_path_buf()),
+        )
         .await
         .context("registering D-Bus interface")?;
 
@@ -865,6 +1060,11 @@ pub async fn run(
             EngineEvent::TranscriptUpdated(text) => {
                 if let Err(e) = Dictate::transcript_updated(&signal_ctx, text).await {
                     tracing::error!("emitting TranscriptUpdated failed: {e}");
+                }
+            }
+            EngineEvent::BackendChanged(backend) => {
+                if let Err(e) = Dictate::backend_changed(&signal_ctx, backend).await {
+                    tracing::error!("emitting BackendChanged failed: {e}");
                 }
             }
         }
@@ -1007,7 +1207,11 @@ mod tests {
     #[tokio::test]
     async fn toggle_debounces_auto_repeat_bursts() {
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineCmd>();
-        let mut d = Dictate::new(tx);
+        let mut d = Dictate::new(
+            tx,
+            Arc::new(SharedState::new(BackendSelection::Auto)),
+            PathBuf::from("models"),
+        );
         // First press: accepted.
         d.toggle().await;
         // Key auto-repeat: the same physical press re-fires the shortcut
@@ -1022,6 +1226,166 @@ mod tests {
         d.toggle().await;
         assert!(matches!(rx.try_recv(), Ok(EngineCmd::Toggle)));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A models dir with fake (empty-file) model sets for the named
+    /// backends ("nemotron"/"zipformer"/"moonshine"). The detection
+    /// helpers only check filenames, so no real models are needed.
+    fn fake_models_dir(with: &[&str]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in with {
+            let (dir, files): (PathBuf, Vec<&str>) = match *name {
+                "nemotron" => (
+                    tmp.path()
+                        .join("sherpa-onnx-nemotron-speech-streaming-en-0.6b"),
+                    vec![
+                        "encoder.int8.onnx",
+                        "decoder.int8.onnx",
+                        "joiner.int8.onnx",
+                        "tokens.txt",
+                    ],
+                ),
+                "zipformer" => (
+                    tmp.path()
+                        .join("sherpa-onnx-streaming-zipformer-en-2023-06-26"),
+                    vec![
+                        "encoder-epoch-99-avg-1.onnx",
+                        "decoder-epoch-99-avg-1.onnx",
+                        "joiner-epoch-99-avg-1.onnx",
+                        "tokens.txt",
+                    ],
+                ),
+                "moonshine" => (
+                    tmp.path().join("sherpa-onnx-moonshine-tiny-en"),
+                    vec![
+                        "encoder_model.ort",
+                        "decoder_model_merged.ort",
+                        "tokens.txt",
+                    ],
+                ),
+                other => panic!("unknown fake backend {other}"),
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in files {
+                std::fs::write(dir.join(f), b"").unwrap();
+            }
+        }
+        tmp
+    }
+
+    #[tokio::test]
+    async fn get_backend_and_get_state_reflect_shared_state() {
+        // The getters read the shared state without an engine round-trip:
+        // whatever the engine loop last published is what they report.
+        let state = Arc::new(SharedState::new(BackendSelection::Nemotron));
+        let d = Dictate::new(
+            mpsc::unbounded_channel().0,
+            state.clone(),
+            PathBuf::from("models"),
+        );
+        assert_eq!(d.get_backend().await, "nemotron");
+        assert_eq!(d.get_state().await, "Idle");
+        state.recording.store(true, Ordering::Relaxed);
+        assert_eq!(d.get_state().await, "Recording");
+        *state.selection.lock().unwrap() = BackendSelection::Moonshine;
+        assert_eq!(d.get_backend().await, "moonshine");
+    }
+
+    #[tokio::test]
+    async fn get_available_backends_lists_auto_plus_installed() {
+        // "auto" first, then the installed concrete backends in preference
+        // order (here: nemotron + moonshine; zipformer absent).
+        let models = fake_models_dir(&["nemotron", "moonshine"]);
+        let d = Dictate::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(SharedState::new(BackendSelection::Auto)),
+            models.path().to_path_buf(),
+        );
+        assert_eq!(
+            d.get_available_backends().await,
+            vec!["auto", "nemotron", "moonshine"]
+        );
+        // An empty models dir still offers "auto" (the load then errors -
+        // nothing better is possible), never a bogus concrete entry.
+        let empty = tempfile::tempdir().unwrap();
+        let d = Dictate::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(SharedState::new(BackendSelection::Auto)),
+            empty.path().to_path_buf(),
+        );
+        assert_eq!(d.get_available_backends().await, vec!["auto"]);
+    }
+
+    /// The settings UI's SetBackend contract at the D-Bus surface: an
+    /// unknown name is rejected immediately (no engine command at all); a
+    /// known name is forwarded to the engine loop and the caller gets the
+    /// engine's verdict back - Ok, or the engine's error message (e.g. the
+    /// while-recording rejection, Option A).
+    #[tokio::test]
+    async fn set_backend_validates_forwards_and_reports_the_engine_verdict() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<EngineCmd>();
+        let d = Dictate::new(
+            tx,
+            Arc::new(SharedState::new(BackendSelection::Auto)),
+            PathBuf::from("models"),
+        );
+
+        // Unknown name: immediate InvalidArgs, nothing queued.
+        let err = d.set_backend("whisper".to_string()).await.unwrap_err();
+        assert!(
+            matches!(err, zbus::fdo::Error::InvalidArgs(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "an invalid name must not reach the engine"
+        );
+
+        // Known name: forwarded with the parsed selection, and the Ok
+        // verdict passes back through to the caller.
+        let caller = tokio::spawn(async move { d.set_backend("nemotron".to_string()).await });
+        let cmd = rx.recv().await.expect("a command");
+        match cmd {
+            EngineCmd::SetBackend { selection, reply } => {
+                assert_eq!(selection, BackendSelection::Nemotron);
+                reply.send(Ok(())).expect("the caller awaits the reply");
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        caller
+            .await
+            .expect("task")
+            .expect("Ok verdict passes through");
+
+        // A failed verdict (the engine's error message) reaches the caller
+        // as a D-Bus error carrying it.
+        let (tx, mut rx) = mpsc::unbounded_channel::<EngineCmd>();
+        let d = Dictate::new(
+            tx,
+            Arc::new(SharedState::new(BackendSelection::Auto)),
+            PathBuf::from("models"),
+        );
+        let caller = tokio::spawn(async move { d.set_backend("moonshine".to_string()).await });
+        let cmd = rx.recv().await.expect("a command");
+        match cmd {
+            EngineCmd::SetBackend { selection, reply } => {
+                assert_eq!(selection, BackendSelection::Moonshine);
+                reply
+                    .send(Err(
+                        "cannot switch the ASR model while recording".to_string()
+                    ))
+                    .expect("the caller awaits the reply");
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        let err = caller.await.expect("task").unwrap_err();
+        match err {
+            zbus::fdo::Error::Failed(msg) => assert!(
+                msg.contains("while recording"),
+                "the engine's message must reach the caller, got: {msg}"
+            ),
+            other => panic!("unexpected error {other:?}"),
+        }
     }
 
     #[test]
@@ -1776,6 +2140,73 @@ mod tests {
             events_rx.try_recv().is_err(),
             "stopping while idle must not emit events"
         );
+    }
+
+    /// The settings UI's model-switch contract on a real engine: a switch
+    /// while recording is rejected (the running pipeline holds the current
+    /// model and its decode state) and the engine keeps the backend it
+    /// has; once idle, the swap loads the new backend and the engine stays
+    /// usable on it. Skipped unless at least two backends are installed
+    /// under `models/` (a swap needs a second model to load); the stop-time
+    /// Deferred paste is sandboxed to faked tools, like the lifecycle test.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn set_backend_rejected_while_recording_and_swaps_when_idle() {
+        let _lock = model_lock();
+        let Some(models) = repo_models_dir() else {
+            return;
+        };
+        let available = crate::asr::available_backends(&models);
+        if available.len() < 2 {
+            return; // need two backends to prove a swap
+        }
+        // Prefer Moonshine as the initial backend (fastest to load); the
+        // swap target is any other installed backend.
+        let first = if available.contains(&BackendSelection::Moonshine) {
+            BackendSelection::Moonshine
+        } else {
+            available[0]
+        };
+        let second = available
+            .iter()
+            .copied()
+            .find(|b| *b != first)
+            .expect("at least two backends available");
+        let kind_of = |sel: BackendSelection| match sel {
+            BackendSelection::Nemotron => AsrKind::Nemotron,
+            BackendSelection::Zipformer => AsrKind::Zipformer,
+            _ => AsrKind::Moonshine,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        make_fake_tool(d, "wl-copy", "#!/bin/sh\ncat > /dev/null\n");
+        make_fake_tool(d, "xclip", "#!/bin/sh\ncat > /dev/null\n");
+        make_fake_tool(d, "ydotool", "#!/bin/sh\nexit 0\n");
+        let _env = EnvPatch::new(d, true).await;
+
+        let (events_tx, _events_rx) = mpsc::unbounded_channel::<EngineEvent>();
+        let mut engine = match Engine::load(&models, events_tx, first, TypingMode::Deferred).await {
+            Ok(e) => e,
+            Err(_) => return, // models corrupt or unloadable in this env
+        };
+        assert_eq!(engine.asr.kind(), kind_of(first));
+
+        // Idle: the swap works and the engine reports the new backend.
+        engine.set_backend(second).await.expect("idle swap");
+        assert_eq!(engine.asr.kind(), kind_of(second));
+
+        // Recording: the swap is rejected with the documented message and
+        // the engine keeps the backend it has.
+        engine.start().await.expect("start with loaded models");
+        let err = engine.set_backend(first).await.unwrap_err().to_string();
+        assert!(err.contains("while recording"), "unexpected error: {err}");
+        assert_eq!(engine.asr.kind(), kind_of(second));
+        engine.stop().await;
+
+        // After the stop, the rejected swap works.
+        engine.set_backend(first).await.expect("swap after stop");
+        assert_eq!(engine.asr.kind(), kind_of(first));
     }
 
     /// A `start()` that fails after `Engine::load` must leave no capture

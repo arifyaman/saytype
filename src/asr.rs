@@ -61,8 +61,41 @@ const MIN_TRANSCRIBE_SAMPLES: usize = SAMPLE_RATE as usize / 10;
 pub enum BackendSelection {
     Auto,
     Streaming,
+    /// Force the Nemotron streaming backend (added for the settings UI's
+    /// explicit model picker; the CLI and the persisted config use the
+    /// same name via [`BackendSelection::from_name`]).
+    Nemotron,
     Zipformer,
     Moonshine,
+}
+
+impl BackendSelection {
+    /// The stable name used on the CLI (`--asr`), in the persisted config
+    /// file (`~/.config/saytype/config`), and over D-Bus (`GetBackend`,
+    /// `SetBackend`, `BackendChanged`). Keep in sync with `from_name`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Streaming => "streaming",
+            Self::Nemotron => "nemotron",
+            Self::Zipformer => "zipformer",
+            Self::Moonshine => "moonshine",
+        }
+    }
+
+    /// Parse a selection name (the inverse of [`BackendSelection::as_str`]);
+    /// `None` for anything unrecognized. Case-sensitive, no whitespace
+    /// tolerance: the same strict vocabulary the CLI has always used.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "auto" => Some(Self::Auto),
+            "streaming" => Some(Self::Streaming),
+            "nemotron" => Some(Self::Nemotron),
+            "zipformer" => Some(Self::Zipformer),
+            "moonshine" => Some(Self::Moonshine),
+            _ => None,
+        }
+    }
 }
 
 /// Which backend a loaded `Asr` actually uses.
@@ -125,6 +158,7 @@ impl Asr {
                     Self::create_zipformer(models_dir, num_threads)?
                 }
             },
+            BackendSelection::Nemotron => Self::create_nemotron(models_dir, num_threads)?,
             BackendSelection::Zipformer => Self::create_zipformer(models_dir, num_threads)?,
             BackendSelection::Moonshine => Self::create_moonshine(models_dir, num_threads)?,
         };
@@ -726,6 +760,29 @@ pub fn check_models_dir(models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Which backends have a complete model set installed under `models_dir`
+/// (cheap existence scan via the same `find_*` helpers the loader uses -
+/// no model is opened), in preference order (Nemotron, Zipformer,
+/// Moonshine). Used by the settings UI's model picker (via the daemon's
+/// `GetAvailableBackends`) and by the startup config fallback: only
+/// installed backends are offered/kept. A *corrupt* model still counts as
+/// installed here (the files exist); loading it then fails hard, which is
+/// the documented corrupt-model behavior (gotcha: never silently downgrade
+/// past a broken download).
+pub fn available_backends(models_dir: &Path) -> Vec<BackendSelection> {
+    let mut out = Vec::new();
+    if Asr::find_nemotron(models_dir).is_some() {
+        out.push(BackendSelection::Nemotron);
+    }
+    if Asr::resolve_zipformer_paths(models_dir).is_ok() {
+        out.push(BackendSelection::Zipformer);
+    }
+    if Asr::find_moonshine(models_dir).is_some() {
+        out.push(BackendSelection::Moonshine);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,6 +1047,85 @@ mod tests {
     }
 
     #[test]
+    fn backend_selection_name_round_trip() {
+        // Every variant maps to its CLI/config/D-Bus name and back; the
+        // settings UI and the persisted config rely on this vocabulary.
+        for selection in [
+            BackendSelection::Auto,
+            BackendSelection::Streaming,
+            BackendSelection::Nemotron,
+            BackendSelection::Zipformer,
+            BackendSelection::Moonshine,
+        ] {
+            assert_eq!(
+                BackendSelection::from_name(selection.as_str()),
+                Some(selection)
+            );
+        }
+        // Unknown/malformed names are rejected (case-sensitive, no trim).
+        for bad in ["", "AUTO", "auto ", " nemotron", "streaming2", "whisper"] {
+            assert_eq!(
+                BackendSelection::from_name(bad),
+                None,
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn available_backends_lists_only_complete_dirs_in_preference_order() {
+        // Empty dir: nothing installed (the settings UI then offers only
+        // "auto", which errors at load - nothing better is possible).
+        let models = models_dir();
+        assert!(available_backends(models.path()).is_empty());
+
+        // Moonshine alone.
+        let only_ms = sub(models.path(), "sherpa-onnx-moonshine-tiny-en");
+        file(&only_ms, "encoder_model.ort");
+        file(&only_ms, "decoder_model_merged.ort");
+        file(&only_ms, "tokens.txt");
+        // A half-downloaded Nemotron dir must NOT count (incomplete =
+        // missing, same rule as the loader's detection).
+        let broken = sub(
+            models.path(),
+            "sherpa-onnx-nemotron-speech-streaming-en-0.6b",
+        );
+        file(&broken, "encoder.int8.onnx");
+        file(&broken, "tokens.txt");
+        assert_eq!(
+            available_backends(models.path()),
+            vec![BackendSelection::Moonshine]
+        );
+
+        // All three, reported in preference order (nemotron, zipformer,
+        // moonshine) regardless of dir sort order.
+        let nem = sub(
+            models.path(),
+            "sherpa-onnx-nemotron-speech-streaming-en-0.6b",
+        );
+        file(&nem, "encoder.int8.onnx");
+        file(&nem, "decoder.int8.onnx");
+        file(&nem, "joiner.int8.onnx");
+        file(&nem, "tokens.txt");
+        let zf = sub(
+            models.path(),
+            "sherpa-onnx-streaming-zipformer-en-2023-06-26",
+        );
+        file(&zf, "encoder-epoch-99-avg-1.onnx");
+        file(&zf, "decoder-epoch-99-avg-1.onnx");
+        file(&zf, "joiner-epoch-99-avg-1.onnx");
+        file(&zf, "tokens.txt");
+        assert_eq!(
+            available_backends(models.path()),
+            vec![
+                BackendSelection::Nemotron,
+                BackendSelection::Zipformer,
+                BackendSelection::Moonshine,
+            ]
+        );
+    }
+
+    #[test]
     fn asr_new_without_models_errors_for_every_selection() {
         let models = models_dir();
         // Auto walks the whole fallback chain (nemotron -> zipformer ->
@@ -997,6 +1133,7 @@ mod tests {
         for selection in [
             BackendSelection::Auto,
             BackendSelection::Streaming,
+            BackendSelection::Nemotron,
             BackendSelection::Zipformer,
             BackendSelection::Moonshine,
         ] {
