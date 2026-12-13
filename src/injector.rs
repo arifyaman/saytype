@@ -78,10 +78,16 @@ pub async fn paste_text(text: &str) -> io::Result<()> {
     let start = std::time::Instant::now();
     copy_to_clipboard(text).await?;
     tracing::debug!("clipboard set in {:?}", start.elapsed());
+    // The session is normally stopped by a global hotkey (e.g.
+    // Ctrl+Alt+Shift+Z), and the paste fires ~100 ms later while those
+    // modifiers are still physically held - the target app would then see
+    // Ctrl+Alt+Shift+V instead of Ctrl+V and ignore it. Wait for release.
+    let waited = wait_for_modifiers_released(Duration::from_millis(1500)).await;
+    tracing::debug!("waited {:?} for modifier release", waited);
     let paste_start = std::time::Instant::now();
-    with_timeout("ydotool key ctrl+v", async {
+    with_timeout("ydotool key ctrl+v (29:1 47:1 47:0 29:0)", async {
         let output = tokio::process::Command::new("ydotool")
-            .args(["key", "ctrl+v"])
+            .args(["key", "29:1", "47:1", "47:0", "29:0"])
             .output()
             .await
             .map_err(|e| {
@@ -103,6 +109,85 @@ pub async fn paste_text(text: &str) -> io::Result<()> {
     .await?;
     tracing::debug!("paste keystroke sent in {:?}", paste_start.elapsed());
     Ok(())
+}
+
+/// evdev keycodes of the modifier keys: Ctrl, Shift, Alt, Meta (left/right).
+const MODIFIER_KEYCODES: [usize; 8] = [29, 97, 42, 54, 56, 100, 125, 126];
+
+/// True if any modifier bit is set in an `EVIOCGKEY` key-state bitmap.
+fn any_modifier_down(bitmap: &[u8]) -> bool {
+    MODIFIER_KEYCODES
+        .iter()
+        .any(|&k| bitmap.get(k / 8).is_some_and(|b| b & (1 << (k % 8)) != 0))
+}
+
+/// Check every physical keyboard under /dev/input for a held modifier. Needs
+/// read access to /dev/input (the `input` group); devices that cannot be
+/// opened are ignored, so without access this reports "nothing held".
+fn modifiers_held() -> bool {
+    use std::os::fd::AsRawFd;
+    // EVIOCGKEY(96): _IOC(_IOC_READ, 'E', 0x18, 96)
+    const EVIOCGKEY_96: libc::c_ulong = (2 << 30) | (96 << 16) | (0x45 << 8) | 0x18;
+    let Ok(dir) = std::fs::read_dir("/dev/input") else {
+        return false;
+    };
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("event") {
+            continue;
+        }
+        // Skip ydotool's own virtual device: its synthetic keys must not
+        // block the paste it is about to send.
+        let dev_name = std::fs::read_to_string(format!("/sys/class/input/{name}/device/name"))
+            .unwrap_or_default();
+        if dev_name.contains("ydotool") {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags_nonblock()
+            .open(&path)
+        else {
+            continue;
+        };
+        let mut bitmap = [0u8; 96];
+        // SAFETY: valid fd and a 96-byte buffer matching the encoded length.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGKEY_96, bitmap.as_mut_ptr()) };
+        if rc >= 0 && any_modifier_down(&bitmap) {
+            return true;
+        }
+    }
+    false
+}
+
+trait NonblockOpen {
+    fn custom_flags_nonblock(&mut self) -> &mut Self;
+}
+impl NonblockOpen for std::fs::OpenOptions {
+    fn custom_flags_nonblock(&mut self) -> &mut Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.custom_flags(libc::O_NONBLOCK)
+    }
+}
+
+/// Wait (up to `max`) until no modifier key is physically held, then a short
+/// settle delay. Returns how long it waited.
+async fn wait_for_modifiers_released(max: Duration) -> Duration {
+    let start = std::time::Instant::now();
+    while start.elapsed() < max {
+        let held = tokio::task::spawn_blocking(modifiers_held)
+            .await
+            .unwrap_or(false);
+        if !held {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    start.elapsed()
 }
 
 /// Set the system clipboard to `text`. Tries the tool matching the current
@@ -198,25 +283,27 @@ async fn run_with_stdin(cmd: &str, args: &[&str], input: &str) -> io::Result<()>
     }
 }
 
+/// Arguments for one `ydotool key` call that presses BackSpace `n` times with
+/// no inter-key delay. ydotool 1.x takes raw evdev keycodes (`<code>:<down>`),
+/// not key names, and has no `--repeat`: BackSpace is keycode 14.
+fn backspace_args(n: u32) -> Vec<String> {
+    let mut args = vec!["key".to_string(), "--key-delay".to_string(), "0".to_string()];
+    for _ in 0..n {
+        args.push("14:1".to_string());
+        args.push("14:0".to_string());
+    }
+    args
+}
+
 /// Delete `n` characters from the end of the focused input, using ydotool.
-/// One ydotool invocation repeats the BackSpace key `n` times with no
-/// inter-key delay (verified ~0.1 ms per key at the uinput level).
+/// One ydotool invocation presses BackSpace `n` times (see [`backspace_args`]).
 pub async fn backspaces(n: u32) -> io::Result<()> {
     if n == 0 {
         return Ok(());
     }
     with_timeout("ydotool key Backspace", async {
         let output = tokio::process::Command::new("ydotool")
-            .args([
-                "key",
-                "--repeat",
-                &n.to_string(),
-                "--delay",
-                "0",
-                "--repeat-delay",
-                "0",
-                "Backspace",
-            ])
+            .args(backspace_args(n))
             .output()
             .await
             .map_err(|e| {
@@ -360,6 +447,16 @@ mod tests {
         // an empty transcript: the one-shot stop paste must succeed without
         // touching the clipboard or the focused app (no subprocess spawned).
         assert!(paste_text("").await.is_ok());
+    }
+
+    #[test]
+    fn modifier_bitmap_detection() {
+        let mut bm = [0u8; 96];
+        assert!(!any_modifier_down(&bm));
+        bm[30 / 8] |= 1 << (30 % 8); // KEY_A is not a modifier
+        assert!(!any_modifier_down(&bm));
+        bm[29 / 8] |= 1 << (29 % 8); // KEY_LEFTCTRL
+        assert!(any_modifier_down(&bm));
     }
 
     #[tokio::test]
@@ -530,7 +627,7 @@ mod tests {
         assert!(!d.join("xclip.log").exists());
         assert_eq!(
             std::fs::read_to_string(d.join("ydotool.log")).unwrap(),
-            "key\nctrl+v\n"
+            "key\n29:1\n47:1\n47:0\n29:0\n"
         );
     }
 
@@ -577,7 +674,7 @@ mod tests {
         assert!(!d.join("wl-copy.log").exists());
         assert_eq!(
             std::fs::read_to_string(d.join("ydotool.log")).unwrap(),
-            "key\nctrl+v\n"
+            "key\n29:1\n47:1\n47:0\n29:0\n"
         );
     }
 

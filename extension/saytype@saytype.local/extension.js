@@ -211,7 +211,9 @@ SayTypeHUD.prototype = {
 
     // The proxy reports loss of the name owner (daemon died) so a stale
     // pill gets cleared even if the daemon crashes.
-    this._nameConn = proxy.connect('g-name-loss', () => {
+    this._nameConn = proxy.connect('notify::g-name-owner', () => {
+      if (proxy.g_name_owner)
+        return;
       log('saytype-hud: daemon left the bus, hiding HUD');
       this._setState(false);
     });
