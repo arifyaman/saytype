@@ -471,10 +471,15 @@ fn run_stream_test(args: &[String]) {
 }
 
 /// Recording mode: `saytype --record [--asr <sel>] [--out DIR] [--labels
-/// MIC,REMOTE]`. Captures the mic and the desktop audio as two separate
-/// tracks, transcribes both with per-track VAD segmentation, and writes a
-/// timestamped, speaker-labeled transcript (plus the raw WAVs) to the output
-/// directory. Runs until Ctrl+C. Nothing is ever typed into any app.
+/// MIC,REMOTE] [--mic NAME] [--desktop NAME] [--list-devices]`. Captures the
+/// mic and the desktop audio as two separate tracks, transcribes both with
+/// per-track VAD segmentation, and writes a timestamped, speaker-labeled
+/// transcript (plus the raw WAVs) to the output directory. Runs until Ctrl+C.
+/// Nothing is ever typed into any app.
+///
+/// `--mic`/`--desktop` pin each track to a specific device (by name); without
+/// them the system defaults are used. `--list-devices` prints the available
+/// mics/speakers and exits without recording.
 fn run_record(args: &[String]) {
     let (rest, selection) = parse_asr_selection(args);
     // Offline-style command: no flag means auto (the persisted daemon choice
@@ -482,6 +487,9 @@ fn run_record(args: &[String]) {
     let selection = selection.unwrap_or(asr::BackendSelection::Auto);
     let mut out: Option<PathBuf> = None;
     let mut labels: Option<(String, String)> = None;
+    let mut list_devices = false;
+    let mut mic_query: Option<String> = None;
+    let mut desktop_query: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -489,7 +497,9 @@ fn run_record(args: &[String]) {
             "--out" => {
                 i += 1;
                 match rest.get(i) {
-                    Some(v) if !v.is_empty() => out = Some(PathBuf::from(v)),
+                    Some(v) if !v.is_empty() && !v.starts_with("--") => {
+                        out = Some(PathBuf::from(v))
+                    }
                     _ => {
                         eprintln!("--out expects a directory");
                         std::process::exit(2);
@@ -499,19 +509,42 @@ fn run_record(args: &[String]) {
             "--labels" => {
                 i += 1;
                 match rest.get(i) {
-                    Some(v) => match parse_labels(v) {
+                    Some(v) if !v.starts_with("--") => match parse_labels(v) {
                         Some(pair) => labels = Some(pair),
                         None => {
                             eprintln!("--labels expects \"MIC,REMOTE\" (both non-empty)");
                             std::process::exit(2);
                         }
                     },
-                    None => {
+                    _ => {
                         eprintln!("--labels expects \"MIC,REMOTE\"");
                         std::process::exit(2);
                     }
                 }
             }
+            "--mic" => {
+                i += 1;
+                match rest.get(i) {
+                    Some(v) if !v.is_empty() && !v.starts_with("--") => mic_query = Some(v.clone()),
+                    _ => {
+                        eprintln!("--mic expects a device name");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--desktop" => {
+                i += 1;
+                match rest.get(i) {
+                    Some(v) if !v.is_empty() && !v.starts_with("--") => {
+                        desktop_query = Some(v.clone())
+                    }
+                    _ => {
+                        eprintln!("--desktop expects a device name");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--list-devices" => list_devices = true,
             other => positional.push(other.to_string()),
         }
         i += 1;
@@ -523,6 +556,46 @@ fn run_record(args: &[String]) {
         );
         std::process::exit(2);
     }
+
+    // --list-devices: print the available mics/speakers and exit (no recording).
+    if list_devices {
+        print_device_list();
+        return;
+    }
+
+    // Resolve any --mic/--desktop selection to PipeWire node ids. A bad or
+    // ambiguous name is a usage error (exit 2) before any capture starts.
+    let mut mic_node = None;
+    let mut remote_node = None;
+    if mic_query.is_some() || desktop_query.is_some() {
+        match audio::list_audio_devices() {
+            Ok((sources, sinks)) => {
+                if let Some(q) = &mic_query {
+                    mic_node = Some(match audio::resolve_device(q, &sources) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    });
+                }
+                if let Some(q) = &desktop_query {
+                    remote_node = Some(match audio::resolve_device(q, &sinks) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
+                    });
+                }
+            }
+            Err(e) => {
+                eprintln!("cannot list audio devices: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let out =
         out.unwrap_or_else(|| PathBuf::from(format!("saytype-record-{}", record::dir_timestamp())));
     let (mic_label, remote_label) =
@@ -535,12 +608,41 @@ fn run_record(args: &[String]) {
             out_dir: out,
             mic_label,
             remote_label,
+            mic_node,
+            remote_node,
         };
         if let Err(e) = record::run(&models, selection, &opts).await {
             eprintln!("record failed: {e:#}");
             std::process::exit(1);
         }
     });
+}
+
+/// Print the available microphones and speakers (for `--list-devices`).
+fn print_device_list() {
+    match audio::list_audio_devices() {
+        Ok((sources, sinks)) => {
+            println!("Microphones (use with --mic):");
+            if sources.is_empty() {
+                println!("  (none found)");
+            }
+            for d in &sources {
+                println!("  - {}", d.description);
+            }
+            println!();
+            println!("Speakers / desktop audio (use with --desktop):");
+            if sinks.is_empty() {
+                println!("  (none found)");
+            }
+            for d in &sinks {
+                println!("  - {}", d.description);
+            }
+        }
+        Err(e) => {
+            eprintln!("could not list audio devices: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Parse a `"MIC,REMOTE"` label pair: exactly two non-empty, trimmed parts.
@@ -576,10 +678,13 @@ fn main() {
                     saytype --paste-test <text>\n  \
                     \t                  offline injector check: clipboard set + ydotool paste\n  \
                     saytype --record [--asr <sel>] [--out DIR]\n  \
-                    \t               [--labels \"MIC,REMOTE\"]\n  \
+                    \t               [--labels \"MIC,REMOTE\"] [--mic NAME]\n  \
+                    \t               [--desktop NAME] [--list-devices]\n  \
                     \t                  record mic + desktop audio as two tracks, transcribe\n  \
                     \t                  both, write a timestamped speaker-labeled transcript\n  \
-                    \t                  (Ctrl+C to stop; nothing is typed into any app)\n\n\
+                    \t                  (Ctrl+C to stop; nothing is typed into any app)\n  \
+                    \t                  --mic/--desktop pick the devices (substring of the\n  \
+                    \t                  name); --list-devices shows what is available\n\n\
                     <sel> = auto | streaming | nemotron | zipformer | moonshine\n  \
                     \t      auto = best available (nemotron > zipformer > moonshine)\n  \
                     \t      streaming = best streaming backend (nemotron > zipformer)\n  \

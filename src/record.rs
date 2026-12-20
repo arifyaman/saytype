@@ -68,6 +68,12 @@ pub struct RecordOptions {
     pub mic_label: String,
     /// Label for the desktop-audio track in the transcript.
     pub remote_label: String,
+    /// Optional node id pinning the mic track to a specific device
+    /// (`None` = system default input).
+    pub mic_node: Option<u32>,
+    /// Optional node id pinning the desktop-audio track to a specific sink
+    /// (`None` = discovered default sink).
+    pub remote_node: Option<u32>,
 }
 
 /// Run one recording session: load the model, capture both tracks until
@@ -94,8 +100,14 @@ pub async fn run(
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<f32>>(256);
     let (remote_tx, remote_rx) = mpsc::channel::<Vec<f32>>(256);
     let (exited_tx, mut exited_rx) = oneshot::channel::<()>();
-    let capture = audio::start_dual_capture(mic_tx, remote_tx, exited_tx)
-        .map_err(|e| anyhow::anyhow!("cannot start dual capture: {e}"))?;
+    let capture = audio::start_dual_capture(
+        mic_tx,
+        remote_tx,
+        exited_tx,
+        opts.mic_node,
+        opts.remote_node,
+    )
+    .map_err(|e| anyhow::anyhow!("cannot start dual capture: {e}"))?;
     tracing::info!(
         "recording to {:?} (mic='{}', remote='{}')",
         opts.out_dir,

@@ -5,8 +5,9 @@
 models/*
 !models/.gitkeep
 
-# Local test recordings
+# Local test recordings (audio + transcripts from `--record`)
 *.wav
+saytype-record-*/
 
 # Editor / OS noise
 *~

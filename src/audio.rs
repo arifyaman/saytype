@@ -166,28 +166,35 @@ const PROBE_NAME: &str = "saytype-record-probe";
 /// up in the registry before giving up (WirePlumber policy runs async).
 const SINK_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Start recording capture on two tracks at once: the microphone (default
-/// input, same routing as the dictation daemon) and the desktop audio (the
-/// default output, captured through its sink). Both tracks deliver 16 kHz
-/// mono f32 frames on their own channel, so the consumer can label every
-/// segment by track - track identity is speaker identity, no diarization
-/// needed.
+/// Start recording capture on two tracks at once: the microphone and the
+/// desktop audio (captured through a sink's monitor). Both tracks deliver
+/// 16 kHz mono f32 frames on their own channel, so the consumer can label
+/// every segment by track - track identity is speaker identity, no
+/// diarization needed.
 ///
-/// Returns [`CaptureHandle`] (stop semantics identical to [`start_capture`])
-/// or an error when the default output cannot be found (e.g. no audio
-/// output configured) - the latter happens before any thread is spawned.
+/// `mic_node` / `remote_node` are optional node ids (see [`list_audio_devices`]
+/// and [`resolve_device`]) that pin each track to a specific device; `None`
+/// uses the system default (default input for the mic, discovered default
+/// sink for the desktop track). Returns [`CaptureHandle`] (stop semantics
+/// identical to [`start_capture`]) or an error when the desktop sink cannot
+/// be found - that happens before any thread is spawned.
 pub fn start_dual_capture(
     mic_tx: mpsc::Sender<Vec<f32>>,
     remote_tx: mpsc::Sender<Vec<f32>>,
     exited_tx: oneshot::Sender<()>,
+    mic_node: Option<u32>,
+    remote_node: Option<u32>,
 ) -> Result<CaptureHandle, String> {
-    let sink_id = discover_default_sink()?;
+    let sink_id = match remote_node {
+        Some(id) => id,
+        None => discover_default_sink()?,
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let join = std::thread::Builder::new()
         .name("saytype-dual-audio".into())
         .spawn(move || {
-            let res = run_dual_capture(&stop_thread, mic_tx, remote_tx, sink_id);
+            let res = run_dual_capture(&stop_thread, mic_tx, remote_tx, mic_node, sink_id);
             tracing::info!("dual capture thread exiting");
             let _ = exited_tx.send(());
             if let Err(e) = res {
@@ -205,6 +212,7 @@ fn run_dual_capture(
     stop: &Arc<AtomicBool>,
     mic_tx: mpsc::Sender<Vec<f32>>,
     remote_tx: mpsc::Sender<Vec<f32>>,
+    mic_node: Option<u32>,
     sink_id: u32,
 ) -> Result<(), String> {
     pw::init();
@@ -215,8 +223,11 @@ fn run_dual_capture(
         .connect_rc(None)
         .map_err(|e| format!("connect: {e}"))?;
 
+    // A specific mic node id pins the track to that device; ID_ANY uses the
+    // system default input.
+    let mic_target = mic_node.unwrap_or(pw::constants::ID_ANY);
     let mic = create_capture_stream(&core, "saytype-record-mic", "Dictation")?;
-    let mic_pod = connect_stream(&mic, Direction::Input, pw::constants::ID_ANY)?;
+    let mic_pod = connect_stream(&mic, Direction::Input, mic_target)?;
     let mic_listener = attach_capture_listener(&mic, &mainloop, mic_tx, stop.clone())?;
 
     // Targeting the sink node makes PipeWire capture that sink's monitor
@@ -420,6 +431,170 @@ fn extract_sink_id(state: &Mutex<Discovery>) -> Option<u32> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Device selection: list the available mics/speakers and resolve a user's
+// name query to a node id, so --record can target a specific device instead
+// of the system defaults.
+// ---------------------------------------------------------------------------
+
+/// One selectable audio device (a microphone source or a speaker sink).
+#[derive(Debug, Clone)]
+pub struct DeviceEntry {
+    /// PipeWire node id - what the capture stream connects to.
+    pub id: u32,
+    /// Human-friendly `node.description` (falls back to `node.name`).
+    pub description: String,
+    /// Technical `node.name`.
+    pub name: String,
+}
+
+#[derive(Default)]
+struct DeviceScan {
+    sources: Vec<DeviceEntry>,
+    sinks: Vec<DeviceEntry>,
+}
+
+/// List the machine's audio devices: microphone inputs (`Audio/Source`
+/// nodes) and speaker outputs (`Audio/Sink` nodes). Only real hardware
+/// devices are listed (those carrying a `device.id`); capture/playback stream
+/// nodes are skipped. Returns `(sources, sinks)`.
+pub fn list_audio_devices() -> Result<(Vec<DeviceEntry>, Vec<DeviceEntry>), String> {
+    pw::init();
+    let mainloop = MainLoopRc::new(None).map_err(|e| format!("mainloop: {e}"))?;
+    let context = ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| format!("connect: {e}"))?;
+
+    let registry = core.get_registry().map_err(|e| format!("registry: {e}"))?;
+    let state = Arc::new(Mutex::new(DeviceScan::default()));
+    let collector = state.clone();
+    let _listener = registry
+        .add_listener_local()
+        .global(move |obj| {
+            let Some(props) = obj.props else { return };
+            // Only real devices carry device.id; stream nodes don't.
+            if props.get("device.id").is_none() {
+                return;
+            }
+            let class = props.get("media.class").unwrap_or("");
+            if class != "Audio/Source" && class != "Audio/Sink" {
+                return;
+            }
+            let name = props.get("node.name").unwrap_or("").to_string();
+            let desc = props.get("node.description").unwrap_or("");
+            let entry = DeviceEntry {
+                id: obj.id,
+                description: if desc.is_empty() {
+                    name.clone()
+                } else {
+                    desc.to_string()
+                },
+                name,
+            };
+            let Ok(mut st) = collector.lock() else { return };
+            if class == "Audio/Source" {
+                st.sources.push(entry);
+            } else {
+                st.sinks.push(entry);
+            }
+        })
+        .register();
+
+    // Drain the registry's initial burst of globals. Devices don't appear or
+    // vanish while listing, so a fixed collection window is enough.
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(20)));
+    }
+
+    let st = state
+        .lock()
+        .map_err(|_| "device scan lock poisoned".to_string())?;
+    Ok((st.sources.clone(), st.sinks.clone()))
+}
+
+/// Resolve a user-supplied device query to a node id: case-insensitive
+/// substring match against each device's description and name. Exactly one
+/// match is required - zero is a "not found" error, and several list the
+/// candidates so the user can be more specific (never guess silently).
+pub fn resolve_device(query: &str, devices: &[DeviceEntry]) -> Result<u32, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Err("empty device query".to_string());
+    }
+    let matches: Vec<&DeviceEntry> = devices
+        .iter()
+        .filter(|d| d.description.to_lowercase().contains(&q) || d.name.to_lowercase().contains(&q))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].id),
+        0 => Err(format!("no audio device matching {query:?}")),
+        _ => {
+            let candidates: Vec<String> = matches
+                .iter()
+                .map(|d| format!("  - {} [{}]", d.description, d.name))
+                .collect();
+            Err(format!(
+                "device {query:?} is ambiguous, matches:\n{}",
+                candidates.join("\n")
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn dev(id: u32, desc: &str, name: &str) -> DeviceEntry {
+        DeviceEntry {
+            id,
+            description: desc.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn resolves_unique_substring_case_insensitive() {
+        let devs = vec![
+            dev(1, "UMC202HD 192k Direct", "alsa_input.usb-BEHRINGER"),
+            dev(2, "Logitech G PRO X Headset", "alsa_input.usb-Logitech"),
+        ];
+        assert_eq!(resolve_device("umc202hd", &devs).unwrap(), 1);
+        assert_eq!(resolve_device("LOGITECH", &devs).unwrap(), 2);
+        // Matches on the technical node.name too.
+        assert_eq!(resolve_device("BEHRINGER", &devs).unwrap(), 1);
+    }
+
+    #[test]
+    fn no_match_is_an_error() {
+        let devs = vec![dev(1, "UMC202HD", "a")];
+        let err = resolve_device("razr", &devs).unwrap_err();
+        assert!(err.contains("no audio device"), "{err}");
+    }
+
+    #[test]
+    fn ambiguous_match_lists_candidates() {
+        let devs = vec![
+            dev(1, "USB Audio Speakers", "alsa_out.a"),
+            dev(2, "USB Audio Headphones", "alsa_out.b"),
+        ];
+        let err = resolve_device("usb audio", &devs).unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("USB Audio Speakers"), "{err}");
+        assert!(err.contains("USB Audio Headphones"), "{err}");
+    }
+
+    #[test]
+    fn empty_query_is_an_error() {
+        let devs = vec![dev(1, "x", "y")];
+        assert!(resolve_device("   ", &devs).is_err());
+    }
 }
 
 struct StreamUserData {
