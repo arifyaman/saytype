@@ -28,7 +28,7 @@ const APP_DIR: &str = "saytype";
 const CONFIG_FILE: &str = "config";
 
 /// All persisted settings, with defaults for anything absent or unreadable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Settings {
     /// The backend selection; `None` = "no choice" (the daemon starts on
     /// auto).
@@ -36,15 +36,6 @@ pub struct Settings {
     /// Whether the Deferred-mode stop paste is followed by an Enter
     /// keystroke (settings UI toggle).
     pub enter_after_paste: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            backend: None,
-            enter_after_paste: false,
-        }
-    }
 }
 
 /// The config file path: `$XDG_CONFIG_HOME/saytype/config`, falling back

@@ -4,6 +4,7 @@ mod config;
 mod daemon;
 mod injector;
 mod onnx;
+mod record;
 mod transcript;
 mod vad;
 
@@ -469,6 +470,90 @@ fn run_stream_test(args: &[String]) {
     }
 }
 
+/// Recording mode: `saytype --record [--asr <sel>] [--out DIR] [--labels
+/// MIC,REMOTE]`. Captures the mic and the desktop audio as two separate
+/// tracks, transcribes both with per-track VAD segmentation, and writes a
+/// timestamped, speaker-labeled transcript (plus the raw WAVs) to the output
+/// directory. Runs until Ctrl+C. Nothing is ever typed into any app.
+fn run_record(args: &[String]) {
+    let (rest, selection) = parse_asr_selection(args);
+    // Offline-style command: no flag means auto (the persisted daemon choice
+    // belongs to the daemon, like --transcribe/--stream-test).
+    let selection = selection.unwrap_or(asr::BackendSelection::Auto);
+    let mut out: Option<PathBuf> = None;
+    let mut labels: Option<(String, String)> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--out" => {
+                i += 1;
+                match rest.get(i) {
+                    Some(v) if !v.is_empty() => out = Some(PathBuf::from(v)),
+                    _ => {
+                        eprintln!("--out expects a directory");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--labels" => {
+                i += 1;
+                match rest.get(i) {
+                    Some(v) => match parse_labels(v) {
+                        Some(pair) => labels = Some(pair),
+                        None => {
+                            eprintln!("--labels expects \"MIC,REMOTE\" (both non-empty)");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => {
+                        eprintln!("--labels expects \"MIC,REMOTE\"");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if !positional.is_empty() {
+        eprintln!(
+            "--record takes no positional arguments (got {:?})",
+            positional[0]
+        );
+        std::process::exit(2);
+    }
+    let out =
+        out.unwrap_or_else(|| PathBuf::from(format!("saytype-record-{}", record::dir_timestamp())));
+    let (mic_label, remote_label) =
+        labels.unwrap_or_else(|| ("You".to_string(), "Other".to_string()));
+    let models = models_dir();
+    let rt = runtime();
+    rt.block_on(async move {
+        init_logging();
+        let opts = record::RecordOptions {
+            out_dir: out,
+            mic_label,
+            remote_label,
+        };
+        if let Err(e) = record::run(&models, selection, &opts).await {
+            eprintln!("record failed: {e:#}");
+            std::process::exit(1);
+        }
+    });
+}
+
+/// Parse a `"MIC,REMOTE"` label pair: exactly two non-empty, trimmed parts.
+fn parse_labels(value: &str) -> Option<(String, String)> {
+    let (mic, remote) = value.split_once(',')?;
+    let mic = mic.trim();
+    let remote = remote.trim();
+    if mic.is_empty() || remote.is_empty() || remote.contains(',') {
+        return None;
+    }
+    Some((mic.to_string(), remote.to_string()))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -476,6 +561,7 @@ fn main() {
         Some("--vad-test") => run_vad_test(&args[2..]),
         Some("--stream-test") => run_stream_test(&args[2..]),
         Some("--paste-test") => run_paste_test(&args[2..]),
+        Some("--record") => run_record(&args[2..]),
         Some("--help") | Some("-h") => {
             println!(
                 "saytype - background speech-to-text dictation daemon\n\n\
@@ -488,7 +574,12 @@ fn main() {
                     saytype --stream-test [--asr streaming] <wav>\n  \
                     \t                  offline streaming replay: partials + committed finals\n  \
                     saytype --paste-test <text>\n  \
-                    \t                  offline injector check: clipboard set + ydotool paste\n\n\
+                    \t                  offline injector check: clipboard set + ydotool paste\n  \
+                    saytype --record [--asr <sel>] [--out DIR]\n  \
+                    \t               [--labels \"MIC,REMOTE\"]\n  \
+                    \t                  record mic + desktop audio as two tracks, transcribe\n  \
+                    \t                  both, write a timestamped speaker-labeled transcript\n  \
+                    \t                  (Ctrl+C to stop; nothing is typed into any app)\n\n\
                     <sel> = auto | streaming | nemotron | zipformer | moonshine\n  \
                     \t      auto = best available (nemotron > zipformer > moonshine)\n  \
                     \t      streaming = best streaming backend (nemotron > zipformer)\n  \
@@ -511,6 +602,34 @@ fn main() {
             std::process::exit(2);
         }
         None => run_daemon(&args[1..]),
+    }
+}
+
+#[cfg(test)]
+mod record_label_tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_valid_pair_and_trims() {
+        assert_eq!(
+            parse_labels("You,Interviewer"),
+            Some(("You".to_string(), "Interviewer".to_string()))
+        );
+        assert_eq!(
+            parse_labels("  Me ,  Them  "),
+            Some(("Me".to_string(), "Them".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_pairs() {
+        // No comma, empty parts, and more than two parts are all invalid.
+        assert_eq!(parse_labels("onlyone"), None);
+        assert_eq!(parse_labels("a,"), None);
+        assert_eq!(parse_labels(",b"), None);
+        assert_eq!(parse_labels(","), None);
+        assert_eq!(parse_labels("a,b,c"), None);
+        assert_eq!(parse_labels(""), None);
     }
 }
 

@@ -253,6 +253,63 @@ fn paste_test_with_empty_text_exits_0_without_any_subprocess() {
 }
 
 #[test]
+fn record_misuse_exits_2_before_any_capture() {
+    // --record is a live capture mode; every misuse must be rejected with a
+    // usage error (exit 2) before any model load or audio capture starts.
+    // (A valid --record blocks until Ctrl+C, so only the fail-fast paths are
+    // asserted here.)
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = tmp.path();
+
+    // Positional argument: --record takes none.
+    let (code, _out, err) = run_record_args(&["--record", "extra"], models);
+    assert_eq!(code, Some(2), "positional arg must exit 2, stderr: {err}");
+    assert!(
+        err.contains("no positional arguments"),
+        "expected positional-arg diagnostic, got: {err}"
+    );
+
+    // --labels without a comma (needs exactly MIC,REMOTE).
+    let (code, _out, err) = run_record_args(&["--record", "--labels", "onlyone"], models);
+    assert_eq!(
+        code,
+        Some(2),
+        "comma-less --labels must exit 2, stderr: {err}"
+    );
+
+    // --labels with an empty part.
+    let (code, _out, err) = run_record_args(&["--record", "--labels", "a,"], models);
+    assert_eq!(
+        code,
+        Some(2),
+        "empty --labels part must exit 2, stderr: {err}"
+    );
+
+    // --out with no value.
+    let (code, _out, err) = run_record_args(&["--record", "--out"], models);
+    assert_eq!(code, Some(2), "value-less --out must exit 2, stderr: {err}");
+
+    // Invalid --asr value (shared parser) exits 2 before capture.
+    let (code, _out, err) = run_record_args(&["--record", "--asr", "bogus"], models);
+    assert_eq!(code, Some(2), "invalid --asr must exit 2, stderr: {err}");
+}
+
+/// Run `saytype` with the given args and the models dir pointed at `models`.
+fn run_record_args(args: &[&str], models: &std::path::Path) -> (Option<i32>, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_saytype"));
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.env("SAYTYPE_MODELS_DIR", models);
+    let out = cmd.output().expect("run saytype");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
 fn help_exits_0_and_lists_all_subcommands() {
     for flag in ["--help", "-h"] {
         let (code, stdout, _stderr) = run_args(&[flag]);
@@ -262,6 +319,7 @@ fn help_exits_0_and_lists_all_subcommands() {
             "--vad-test",
             "--stream-test",
             "--paste-test",
+            "--record",
         ] {
             assert!(stdout.contains(sub), "{flag} output must mention {sub}");
         }

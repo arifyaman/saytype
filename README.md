@@ -89,6 +89,30 @@ saytype --transcribe <wav>
 saytype --vad-test <wav>
 ```
 
+## Recording mode (dual-track)
+
+`saytype --record` captures **two audio tracks at once** - your microphone
+and the desktop audio (the remote end of a call) - and writes a timestamped,
+speaker-labeled transcript plus the raw audio. Nothing is ever typed into any
+app; it is the mirror image of dictation. Useful for interviews, meetings, or
+anyone-on-a-call where you want a written record of both sides.
+
+```sh
+saytype --record [--asr <sel>] [--out DIR] [--labels "MIC,REMOTE"]
+```
+
+- Press Ctrl+C to stop. The transcript is rewritten after every utterance, so
+  everything transcribed so far is always on disk.
+- `--out DIR` (default `saytype-record-<timestamp>/`) receives `mic.wav`,
+  `remote.wav` (16 kHz mono), `transcript.md`, and `transcript.json`.
+- `--labels` names the two speakers in the transcript (default `You,Other`);
+  the mic track is always the first label, the desktop-audio track the second.
+- Speaker identity comes from the track, not from a diarization model, so
+  labels are reliable; the only ambiguous case is simultaneous speech, which
+  shows up as two overlapping timestamps.
+- The desktop-audio track needs an audio output to exist (it captures the
+  default sink); if none is configured, recording fails with a clear message.
+
 ## Model selection
 
 All three ASR backends can coexist in `models/`; the daemon auto-detects

@@ -6,7 +6,8 @@
 //! channel into the rest of the daemon.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::{
@@ -143,7 +144,7 @@ fn run_capture(stop: &Arc<AtomicBool>, frame_tx: mpsc::Sender<Vec<f32>>) -> Resu
         .map_err(|e| format!("listener: {e}"))?;
 
     // The serialized param pod must outlive the stream's parameter negotiation.
-    let pod_bytes = connect_capture_stream(&stream)?;
+    let pod_bytes = connect_stream(&stream, Direction::Input, pw::constants::ID_ANY)?;
 
     tracing::info!("audio capture loop running");
     mainloop.run();
@@ -153,16 +154,293 @@ fn run_capture(stop: &Arc<AtomicBool>, frame_tx: mpsc::Sender<Vec<f32>>) -> Resu
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Dual-track capture (recording mode): microphone + desktop audio.
+// ---------------------------------------------------------------------------
+
+/// Name of the throwaway probe stream used to discover the default sink (see
+/// [`discover_default_sink`]).
+const PROBE_NAME: &str = "saytype-record-probe";
+
+/// How long to wait for the probe stream's link to the default sink to show
+/// up in the registry before giving up (WirePlumber policy runs async).
+const SINK_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Start recording capture on two tracks at once: the microphone (default
+/// input, same routing as the dictation daemon) and the desktop audio (the
+/// default output, captured through its sink). Both tracks deliver 16 kHz
+/// mono f32 frames on their own channel, so the consumer can label every
+/// segment by track - track identity is speaker identity, no diarization
+/// needed.
+///
+/// Returns [`CaptureHandle`] (stop semantics identical to [`start_capture`])
+/// or an error when the default output cannot be found (e.g. no audio
+/// output configured) - the latter happens before any thread is spawned.
+pub fn start_dual_capture(
+    mic_tx: mpsc::Sender<Vec<f32>>,
+    remote_tx: mpsc::Sender<Vec<f32>>,
+    exited_tx: oneshot::Sender<()>,
+) -> Result<CaptureHandle, String> {
+    let sink_id = discover_default_sink()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let join = std::thread::Builder::new()
+        .name("saytype-dual-audio".into())
+        .spawn(move || {
+            let res = run_dual_capture(&stop_thread, mic_tx, remote_tx, sink_id);
+            tracing::info!("dual capture thread exiting");
+            let _ = exited_tx.send(());
+            if let Err(e) = res {
+                tracing::error!("dual capture failed: {e}");
+            }
+        })
+        .expect("failed to spawn dual audio thread");
+    Ok(CaptureHandle {
+        stop,
+        join: Some(join),
+    })
+}
+
+fn run_dual_capture(
+    stop: &Arc<AtomicBool>,
+    mic_tx: mpsc::Sender<Vec<f32>>,
+    remote_tx: mpsc::Sender<Vec<f32>>,
+    sink_id: u32,
+) -> Result<(), String> {
+    pw::init();
+
+    let mainloop = MainLoopRc::new(None).map_err(|e| format!("mainloop: {e}"))?;
+    let context = ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| format!("connect: {e}"))?;
+
+    let mic = create_capture_stream(&core, "saytype-record-mic", "Dictation")?;
+    let mic_pod = connect_stream(&mic, Direction::Input, pw::constants::ID_ANY)?;
+    let mic_listener = attach_capture_listener(&mic, &mainloop, mic_tx, stop.clone())?;
+
+    // Targeting the sink node makes PipeWire capture that sink's monitor
+    // (the same mechanism `pw-record --target <sink>` uses): the desktop
+    // audio, converted to the negotiated 16 kHz mono format.
+    let remote = create_capture_stream(&core, "saytype-record-remote", "Record")?;
+    let remote_pod = connect_stream(&remote, Direction::Input, sink_id)?;
+    let remote_listener = attach_capture_listener(&remote, &mainloop, remote_tx, stop.clone())?;
+
+    tracing::info!("dual capture loop running (sink {sink_id})");
+    mainloop.run();
+    drop((mic_pod, remote_pod, mic_listener, remote_listener));
+
+    tracing::info!("dual capture loop finished");
+    Ok(())
+}
+
+fn create_capture_stream<'c>(
+    core: &'c pw::core::Core,
+    name: &str,
+    role: &str,
+) -> Result<StreamBox<'c>, String> {
+    let props = properties! {
+        *keys::MEDIA_TYPE => "Audio",
+        *keys::MEDIA_CATEGORY => "Capture",
+        *keys::MEDIA_ROLE => role,
+    };
+    StreamBox::new(core, name, props).map_err(|e| format!("stream {name}: {e}"))
+}
+
+/// Attach the standard capture listener (negotiate format on param change,
+/// decode + forward frames on process) for one capture stream. The returned
+/// listener must be kept alive for the stream's lifetime.
+fn attach_capture_listener(
+    stream: &StreamBox,
+    mainloop: &MainLoopRc,
+    tx: mpsc::Sender<Vec<f32>>,
+    stop: Arc<AtomicBool>,
+) -> Result<pw::stream::StreamListener<StreamUserData>, String> {
+    let ud = StreamUserData { format: None, stop };
+    let ml = mainloop.clone();
+    stream
+        .add_local_listener_with_user_data(ud)
+        .param_changed(|_stream, ud, id, param| {
+            if id != ParamType::Format.as_raw() {
+                return;
+            }
+            let Some(param) = param else {
+                return;
+            };
+            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                return;
+            };
+            if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
+                return;
+            }
+            let mut info = AudioInfoRaw::new();
+            if info.parse(param).is_ok() {
+                ud.format = Some(info);
+            }
+        })
+        .process(move |stream, ud| {
+            if ud.stop.load(Ordering::SeqCst) {
+                ml.quit();
+                return;
+            }
+            let Some(format) = ud.format else {
+                return;
+            };
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
+            }
+            let data = &mut datas[0];
+            let chunk_bytes = data.chunk().size() as usize;
+            let Some(bytes) = data.data() else {
+                return;
+            };
+            let n = chunk_bytes.min(bytes.len());
+            let samples = pcm_to_mono_f32(&format, &bytes[..n]);
+            if !samples.is_empty() && tx.blocking_send(samples).is_err() {
+                // Consumer gone; shut the loop down.
+                ml.quit();
+            }
+        })
+        .register()
+        .map_err(|e| format!("listener: {e}"))
+}
+
+/// Objects observed from the registry while discovering the default sink.
+#[derive(Default)]
+struct Discovery {
+    /// node id -> node.name
+    nodes: std::collections::HashMap<u32, String>,
+    /// (input node id, output node id) of every Link global seen.
+    links: Vec<(u32, u32)>,
+}
+
+/// Find the node id of the default audio output.
+///
+/// PipeWire exposes no "default sink" query to clients, so this uses the
+/// standard routing behavior instead: a fresh *playback* stream connected
+/// with `AUTOCONNECT`/`ID_ANY` is routed by WirePlumber to the default sink,
+/// and the link it creates identifies that sink's node. Steps: register a
+/// registry listener that records Node/Link globals, create the probe stream
+/// (named [`PROBE_NAME`]) and connect it, then pump the main loop until a
+/// link referencing the probe's node shows up. The other end of that link is
+/// the default sink. The probe (and this whole temporary PipeWire session)
+/// is dropped when the function returns; the caller's capture streams are
+/// created afterwards on their own session.
+fn discover_default_sink() -> Result<u32, String> {
+    pw::init();
+    let mainloop = MainLoopRc::new(None).map_err(|e| format!("mainloop: {e}"))?;
+    let context = ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| format!("connect: {e}"))?;
+
+    let registry = core.get_registry().map_err(|e| format!("registry: {e}"))?;
+    let state = Arc::new(Mutex::new(Discovery::default()));
+    let collector = state.clone();
+    let _listener = registry
+        .add_listener_local()
+        .global(move |obj| {
+            let Some(props) = obj.props else { return };
+            let Ok(mut st) = collector.lock() else { return };
+            // Distinguish the object kinds by their props (the crate's
+            // ObjectType enum is not exported): Link globals carry
+            // link.input/output.node; Node globals carry node.name.
+            if let (Some(input), Some(output)) = (
+                props
+                    .get("link.input.node")
+                    .and_then(|v| v.parse::<u32>().ok()),
+                props
+                    .get("link.output.node")
+                    .and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                st.links.push((input, output));
+            } else if let Some(name) = props.get("node.name") {
+                st.nodes.insert(obj.id, name.to_string());
+            }
+        })
+        .register();
+
+    let props = properties! {
+        *keys::MEDIA_TYPE => "Audio",
+        *keys::MEDIA_CATEGORY => "Playback",
+        *keys::MEDIA_ROLE => "Music",
+        // The `name` argument of `pw_stream_new` does not become the node's
+        // `node.name` (that falls back to the application name), and the
+        // discovery below finds the probe node by that property - set it
+        // explicitly.
+        *keys::NODE_NAME => PROBE_NAME,
+    };
+    let probe = StreamBox::new(&core, PROBE_NAME, props).map_err(|e| format!("probe: {e}"))?;
+    // The serialized param pod must outlive the stream's negotiation.
+    let probe_pod = connect_stream(&probe, Direction::Output, pw::constants::ID_ANY)?;
+
+    let deadline = Instant::now() + SINK_DISCOVERY_TIMEOUT;
+    let sink = loop {
+        if let Some(sink) = extract_sink_id(&state) {
+            break Some(sink);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(20)));
+    };
+    drop(probe_pod);
+    drop(probe);
+
+    sink.ok_or_else(|| {
+        format!(
+            "could not find the default audio output: no sink answered the probe stream \
+             within {SINK_DISCOVERY_TIMEOUT:?}. Is an audio output configured?"
+        )
+    })
+}
+
+/// Pull the default-sink node id out of the discovery state: find the probe
+/// stream's node by name, then the link that references it, then the other
+/// end of that link (the sink). Returns `None` until all three are visible.
+fn extract_sink_id(state: &Mutex<Discovery>) -> Option<u32> {
+    let st = state.lock().ok()?;
+    let probe_node = st
+        .nodes
+        .iter()
+        .find(|(_, name)| name.as_str() == PROBE_NAME)
+        .map(|(id, _)| *id)?;
+    for &(input, output) in &st.links {
+        if input == probe_node {
+            return Some(output);
+        }
+        if output == probe_node {
+            return Some(input);
+        }
+    }
+    None
+}
+
 struct StreamUserData {
     format: Option<AudioInfoRaw>,
     stop: Arc<AtomicBool>,
 }
 
-/// Connect the capture stream. We call the FFI directly because the crate's
+/// Connect a stream. We call the FFI directly because the crate's
 /// `Stream::connect` takes `&mut [Pod]` (owned pods) while the only public pod
 /// constructors return references, which is not expressible in the type system.
 /// Returns the serialized pod bytes; the caller must keep them alive.
-fn connect_capture_stream(stream: &StreamBox) -> Result<Vec<u8>, String> {
+///
+/// `target` is the node id to connect to (`pw::constants::ID_ANY` for the
+/// default: the default source for capture, the default sink for playback).
+/// For capture, targeting a *sink* node id makes PipeWire capture that sink's
+/// monitor (the desktop-audio track in recording mode).
+fn connect_stream(
+    stream: &StreamBox,
+    direction: Direction,
+    target: u32,
+) -> Result<Vec<u8>, String> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::S16LE);
     info.set_rate(SAMPLE_RATE as u32);
@@ -186,8 +464,8 @@ fn connect_capture_stream(stream: &StreamBox) -> Result<Vec<u8>, String> {
     let rc = unsafe {
         pw::sys::pw_stream_connect(
             stream.as_raw_ptr(),
-            Direction::Input.as_raw(),
-            pw::constants::ID_ANY,
+            direction.as_raw(),
+            target,
             flags.bits(),
             // `pw_stream_connect` takes `pw_stream_flags` (a u32) and
             // `*mut *const spa_pod`.

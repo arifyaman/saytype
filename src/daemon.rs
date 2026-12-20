@@ -371,7 +371,7 @@ async fn engine_loop(
                         .events
                         .send(EngineEvent::BackendChanged(selection.as_str().to_string()));
                 }
-                let _ = reply.send(result.map(|()| ()).map_err(|e| format!("{e:#}")));
+                let _ = reply.send(result.map_err(|e| format!("{e:#}")));
             }
             EngineCmd::SetEnterAfterPaste(value) => {
                 state.enter_after_paste.store(value, Ordering::Relaxed);
@@ -1108,14 +1108,10 @@ pub async fn run(
     // connection, re-acquire the name, re-register the object. Events that
     // arrive while the bus is down queue up in the unbounded channel and
     // flush once the daemon is back on the bus.
-    loop {
-        match serve_dbus(&cmd_tx, &state, models_dir, &mut events_rx).await {
-            ServeOutcome::BusLost => {
-                tracing::warn!("session bus connection lost; re-registering in 2s");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-            ServeOutcome::EngineGone => break,
-        }
+    while let ServeOutcome::BusLost = serve_dbus(&cmd_tx, &state, models_dir, &mut events_rx).await
+    {
+        tracing::warn!("session bus connection lost; re-registering in 2s");
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     Ok(())
 }
