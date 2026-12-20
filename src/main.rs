@@ -92,7 +92,12 @@ fn run_daemon(args: &[String]) {
         // persisted by the settings UI (~/.config/saytype/config) > auto.
         let config_selection = config::config_path().and_then(|p| config::load_backend(&p));
         let selection = resolve_startup_selection(&models, cli_selection, config_selection);
-        if let Err(e) = daemon::run(&models, selection, typing_mode).await {
+        // The enter-after-paste option is settings-UI-only (no CLI flag):
+        // read the persisted choice, defaulting to off.
+        let enter_after_paste = config::config_path()
+            .map(|p| config::load_enter_after_paste(&p))
+            .unwrap_or(false);
+        if let Err(e) = daemon::run(&models, selection, typing_mode, enter_after_paste).await {
             tracing::error!("daemon failed: {e:?}");
             std::process::exit(1);
         }
@@ -352,8 +357,16 @@ fn drain_commits(
 /// testing `xclip` standalone from an interactive shell) until
 /// `run_with_stdin` stopped waiting for it to fully exit.
 fn run_paste_test(args: &[String]) {
+    // Optional `--enter`: also send Return after the paste, mirroring the
+    // daemon's enter-after-paste option (a manual end-to-end check of it).
+    let enter = args.iter().any(|a| a == "--enter");
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--enter")
+        .collect();
     if args.is_empty() {
-        eprintln!("usage: saytype --paste-test \"<text>\"");
+        eprintln!("usage: saytype --paste-test \"<text>\" [--enter]");
         std::process::exit(2);
     }
     let text = args.join(" ");
@@ -361,7 +374,7 @@ fn run_paste_test(args: &[String]) {
     rt.block_on(async move {
         init_logging();
         let start = std::time::Instant::now();
-        match injector::paste_text(&text).await {
+        match injector::paste_text(&text, enter).await {
             Ok(()) => println!("paste_text OK in {:?}", start.elapsed()),
             Err(e) => {
                 eprintln!("paste_text FAILED in {:?}: {e}", start.elapsed());

@@ -1,7 +1,7 @@
 // SayType preferences - opened from the Extensions app, or:
 //   gnome-extensions prefs saytype@saytype.local
 //
-// Deliberately minimal, two controls:
+// Deliberately minimal, three controls:
 //   - HUD overlay: a GSettings switch (`overlay-enabled`), applied live by
 //     extension.js. Purely extension-side; no daemon involved.
 //   - ASR model: the daemon's backend picker. Talks to the daemon over the
@@ -9,6 +9,10 @@
 //     BackendChanged signal); the daemon applies the swap while idle,
 //     persists it for the next start, and rejects a switch while recording
 //     (the error is shown inline, the picker reverts to the real backend).
+//   - Press Enter after pasting: a daemon-side option (GetEnterAfterPaste/
+//     SetEnterAfterPaste). The daemon's config file is the source of truth
+//     (like the backend picker - no GSettings mirror to drift out of sync);
+//     it applies from the next stop-paste on and persists across restarts.
 //
 // GNOME 46 + 50 compatible: ExtensionPreferences/fillPreferencesWindow -
 // the same surface ding@rastersoft.com and clipboard-indicator use on
@@ -36,6 +40,12 @@ const SayTypeInterface = `
     </method>
     <method name="SetBackend">
       <arg type="s" name="backend" direction="in" />
+    </method>
+    <method name="GetEnterAfterPaste">
+      <arg type="b" name="value" direction="out" />
+    </method>
+    <method name="SetEnterAfterPaste">
+      <arg type="b" name="value" direction="in" />
     </method>
     <signal name="BackendChanged">
       <arg type="s" name="backend" />
@@ -96,6 +106,36 @@ export default class SayTypePreferences extends ExtensionPreferences {
     this._suppressSelect = false; // guard: programmatic set_selected must not re-apply
     this._modelGroup = modelGroup;
 
+    // --- Paste behavior (daemon over D-Bus) ---
+    const pasteGroup = new Adw.PreferencesGroup({
+      title: 'Pasting',
+      description: 'What the daemon does when it injects the transcript into the '
+        + 'focused app at the end of a dictation session (the default, deferred '
+        + 'typing mode pastes the whole transcript at once).',
+    });
+    this._enterRow = new Adw.SwitchRow({
+      title: 'Press Enter after pasting',
+      subtitle: 'Sends Return right after the transcript is pasted - for flows '
+        + 'that end in a submit, like a chat message or a command line.',
+      sensitive: false,
+    });
+    this._enterRow.connect('notify::active', () => this._onEnterToggled());
+    pasteGroup.add(this._enterRow);
+
+    this._pasteErrorLabel = new Gtk.Label({
+      visible: false,
+      wrap: true,
+      xalign: 0,
+      margin_top: 6,
+      margin_bottom: 6,
+      margin_start: 12,
+      margin_end: 12,
+    });
+    pasteGroup.add(this._pasteErrorLabel);
+
+    page.add(pasteGroup);
+    this._suppressEnter = false; // guard: programmatic set_active must not re-apply
+
     this._combo = new Adw.ComboRow({
       title: 'Backend',
       sensitive: false,
@@ -133,10 +173,12 @@ export default class SayTypePreferences extends ExtensionPreferences {
 
     // Keep in sync when the daemon starts/stops/restarts while prefs is open.
     this._ownerConn = this._proxy.connect('notify::g-name-owner', () => {
-      if (this._proxy.g_name_owner)
+      if (this._proxy.g_name_owner) {
         this._loadBackends();
-      else
+        this._loadEnterAfterPaste();
+      } else {
         this._showDaemonDown('the saytype daemon is not running');
+      }
     });
 
     // Any backend change (e.g. made elsewhere, or by our own SetBackend)
@@ -153,6 +195,7 @@ export default class SayTypePreferences extends ExtensionPreferences {
       });
 
     this._loadBackends();
+    this._loadEnterAfterPaste();
   }
 
   async _loadBackends() {
@@ -231,8 +274,58 @@ export default class SayTypePreferences extends ExtensionPreferences {
     }
   }
 
+  async _loadEnterAfterPaste() {
+    try {
+      const [value] = await this._proxy.GetEnterAfterPasteAsync();
+      this._enterRow.set_sensitive(true);
+      this._suppressEnter = true;
+      this._enterRow.set_active(value);
+      this._suppressEnter = false;
+      this._setPasteError(null);
+    } catch (e) {
+      this._enterRow.set_sensitive(false);
+      this._setPasteError(e.message || String(e));
+    }
+  }
+
+  _onEnterToggled() {
+    if (this._suppressEnter)
+      return;
+    this._applyEnterAfterPaste(this._enterRow.get_active());
+  }
+
+  async _applyEnterAfterPaste(value) {
+    try {
+      await this._proxy.SetEnterAfterPasteAsync(value);
+      this._setPasteError(null);
+    } catch (e) {
+      // Rejected or the daemon went away: show the error and revert the
+      // switch to the daemon's actual value.
+      this._setPasteError(e.message || String(e));
+      try {
+        const [current] = await this._proxy.GetEnterAfterPasteAsync();
+        this._suppressEnter = true;
+        this._enterRow.set_active(current);
+        this._suppressEnter = false;
+      } catch (e2) {
+        this._enterRow.set_sensitive(false);
+        this._setPasteError(e2.message || String(e2));
+      }
+    }
+  }
+
+  _setPasteError(message) {
+    if (message) {
+      this._pasteErrorLabel.set_text(message);
+      this._pasteErrorLabel.set_visible(true);
+    } else {
+      this._pasteErrorLabel.set_visible(false);
+    }
+  }
+
   _showDaemonDown(message) {
     this._combo.set_sensitive(false);
+    this._enterRow.set_sensitive(false);
     // Same set_model -> notify::selected trap as in `_loadBackends`.
     this._suppressSelect = true;
     this._combo.set_model(new Gtk.StringList());

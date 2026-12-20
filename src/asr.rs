@@ -3,12 +3,17 @@
 //! Three model families are supported behind one interface, selected from
 //! `models/` and a `BackendSelection`:
 //!
-//! - **Nemotron Speech Streaming EN 0.6B** (mvp2 default): a
-//!   `sherpa-onnx-nemotron-speech-streaming-en-*` dir with
-//!   encoder/decoder/joiner `*.onnx` + `tokens.txt`. Runs as an
-//!   `OnlineRecognizer` with `model_type = "nemo_transducer"` (cache-aware
-//!   FastConformer + RNNT). Trained on ~530k h of audio; emits live
-//!   partials and natively cased, punctuated text.
+//! - **Nemotron Streaming 0.6B** (mvp2 default): two model families share
+//!   one loader. The multilingual **Nemotron 3.5 ASR Streaming**
+//!   (`sherpa-onnx-nemotron-3.5-asr-streaming-*`: 40 language locales,
+//!   native casing + punctuation, per-stream language option via
+//!   `SetOption("language", ...)`, empty/`auto` = detect) is preferred
+//!   when present, over the legacy English-only **Nemotron Speech
+//!   Streaming EN** (`sherpa-onnx-nemotron-speech-streaming-en-*`). Both
+//!   dirs carry encoder/decoder/joiner `*.onnx` + `tokens.txt` and run as
+//!   an `OnlineRecognizer` with `model_type = "nemo_transducer"`
+//!   (cache-aware FastConformer + RNNT); both emit live partials and
+//!   natively cased, punctuated text.
 //! - **Streaming Zipformer**: a `sherpa-onnx-streaming-zipformer-*` dir
 //!   with encoder/decoder/joiner `*epoch*.onnx` + `tokens.txt`. Runs as an
 //!   `OnlineRecognizer`; also produces live partials. Its raw output is
@@ -29,9 +34,12 @@
 //! `sherpa-onnx-online-punct-*` dir (`model.int8.onnx`/`model.onnx` +
 //! `bpe.vocab`) is auto-detected. Zipformer output (all-caps) is always
 //! lowercased and run through the `OnlinePunctuation` model when present.
-//! Nemotron output is natively cased/punctuated; it is lowercased + run
-//! through the punct model when present (denser punctuation), and left
-//! native otherwise. Moonshine output is never post-processed.
+//! Nemotron output is natively cased/punctuated; the legacy EN model is
+//! lowercased + run through the punct model when present (denser
+//! punctuation), and left native otherwise. The multilingual 3.5 model
+//! skips the punct model entirely: its native punctuation covers 40
+//! locales, and the English-only punct model would mangle non-English
+//! output. Moonshine output is never post-processed.
 
 use anyhow::{bail, Context, Result};
 use sherpa_onnx::{
@@ -130,9 +138,16 @@ impl Asr {
         // user (a *missing* model is the legitimate fallback condition).
         let is_corrupt =
             |e: &anyhow::Error| e.downcast_ref::<crate::onnx::CorruptModel>().is_some();
+        // True when the loaded Nemotron backend is the multilingual 3.5
+        // model (decides whether the English-only punct model is loaded;
+        // see the punct match below).
+        let mut nemotron_multilingual = false;
         let backend = match selection {
             BackendSelection::Auto => match Self::create_nemotron(models_dir, num_threads) {
-                Ok(b) => b,
+                Ok((b, m)) => {
+                    nemotron_multilingual = m;
+                    b
+                }
                 Err(e) if is_corrupt(&e) => return Err(e),
                 Err(e) => {
                     tracing::info!("no usable Nemotron streaming model ({e}); trying Zipformer");
@@ -149,7 +164,10 @@ impl Asr {
                 }
             },
             BackendSelection::Streaming => match Self::create_nemotron(models_dir, num_threads) {
-                Ok(b) => b,
+                Ok((b, m)) => {
+                    nemotron_multilingual = m;
+                    b
+                }
                 Err(e) if is_corrupt(&e) => return Err(e),
                 Err(e) => {
                     tracing::info!(
@@ -158,12 +176,22 @@ impl Asr {
                     Self::create_zipformer(models_dir, num_threads)?
                 }
             },
-            BackendSelection::Nemotron => Self::create_nemotron(models_dir, num_threads)?,
+            BackendSelection::Nemotron => {
+                Self::create_nemotron(models_dir, num_threads).map(|(b, m)| {
+                    nemotron_multilingual = m;
+                    b
+                })?
+            }
             BackendSelection::Zipformer => Self::create_zipformer(models_dir, num_threads)?,
             BackendSelection::Moonshine => Self::create_moonshine(models_dir, num_threads)?,
         };
         // The punct model is only useful for streaming backends.
         let punct = match &backend {
+            // The multilingual 3.5 model natively handles casing +
+            // punctuation across 40 locales; the English-only punct model
+            // would only strip and re-add (and mangle non-English output),
+            // so it is skipped for 3.5.
+            Backend::Nemotron(_) if nemotron_multilingual => None,
             Backend::Nemotron(_) | Backend::Zipformer(_) => {
                 Self::create_punct(models_dir, num_threads)
             }
@@ -232,12 +260,20 @@ impl Asr {
         Ok(Backend::Moonshine(recognizer))
     }
 
-    fn create_nemotron(models_dir: &Path, num_threads: i32) -> Result<Backend> {
+    /// Load the Nemotron streaming backend. Returns the recognizer plus
+    /// whether the loaded model is the multilingual 3.5 family (the caller
+    /// uses that to skip the English-only punct model).
+    fn create_nemotron(models_dir: &Path, num_threads: i32) -> Result<(Backend, bool)> {
         let paths = Self::find_nemotron(models_dir).with_context(|| {
-            format!("no Nemotron streaming model found under {:?} (a sherpa-onnx-nemotron-speech-streaming-en-* dir with encoder/decoder/joiner *.onnx + tokens.txt)", models_dir)
+            format!("no Nemotron streaming model found under {:?} (a sherpa-onnx-nemotron-3.5-asr-streaming-* or sherpa-onnx-nemotron-speech-streaming-en-* dir with encoder/decoder/joiner *.onnx + tokens.txt)", models_dir)
         })?;
         tracing::info!(
-            "ASR backend: nemotron speech streaming (en 0.6b) in {:?}",
+            "ASR backend: {} in {:?}",
+            if paths.multilingual {
+                "nemotron 3.5 streaming (multilingual 0.6b)"
+            } else {
+                "nemotron speech streaming (en 0.6b)"
+            },
             paths.dir
         );
         for (path, what) in [
@@ -262,7 +298,7 @@ impl Asr {
 
         let recognizer = OnlineRecognizer::create(&config)
             .context("failed to create Nemotron OnlineRecognizer (check model files)")?;
-        Ok(Backend::Nemotron(recognizer))
+        Ok((Backend::Nemotron(recognizer), paths.multilingual))
     }
 
     fn create_zipformer(models_dir: &Path, num_threads: i32) -> Result<Backend> {
@@ -454,27 +490,37 @@ impl Asr {
         None
     }
 
-    /// Find the Nemotron streaming (English) model dir: a
-    /// `sherpa-onnx-nemotron-speech-streaming-en-*` dir with
-    /// encoder/decoder/joiner ONNX files + `tokens.txt`.
+    /// Find a Nemotron streaming model dir: either the multilingual 3.5
+    /// family (`sherpa-onnx-nemotron-3.5-asr-streaming-*`, preferred) or
+    /// the legacy English-only family
+    /// (`sherpa-onnx-nemotron-speech-streaming-en-*`), each needing
+    /// encoder/decoder/joiner ONNX files + `tokens.txt`. When both families
+    /// are installed, the 3.5 dir wins.
     pub(crate) fn find_nemotron(models_dir: &Path) -> Option<NemotronPaths> {
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(models_dir)
+        // (preference rank, dir): rank 0 = multilingual 3.5, rank 1 =
+        // legacy EN. Sorting puts complete 3.5 dirs first, then legacy.
+        let mut dirs: Vec<(u8, PathBuf)> = std::fs::read_dir(models_dir)
             .ok()?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .map(|n| {
-                            n.to_string_lossy()
-                                .starts_with("sherpa-onnx-nemotron-speech-streaming-en")
-                        })
-                        .unwrap_or(false)
+            .filter_map(|p| {
+                if !p.is_dir() {
+                    return None;
+                }
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                let rank = if name.starts_with("sherpa-onnx-nemotron-3.5-asr-streaming") {
+                    0
+                } else if name.starts_with("sherpa-onnx-nemotron-speech-streaming-en") {
+                    1
+                } else {
+                    return None;
+                };
+                Some((rank, p))
             })
             .collect();
         dirs.sort();
 
-        for dir in &dirs {
+        for (rank, dir) in &dirs {
             let Some(encoder) = find_onnx_preferring_int8(dir, "encoder") else {
                 continue;
             };
@@ -492,6 +538,7 @@ impl Asr {
                     decoder: decoder.to_string_lossy().into(),
                     joiner: joiner.to_string_lossy().into(),
                     tokens: tokens.to_string_lossy().into(),
+                    multilingual: *rank == 0,
                 });
             }
         }
@@ -685,6 +732,10 @@ pub(crate) struct NemotronPaths {
     decoder: String,
     joiner: String,
     tokens: String,
+    /// True for the multilingual Nemotron 3.5 family
+    /// (`sherpa-onnx-nemotron-3.5-asr-streaming-*`), false for the legacy
+    /// English-only `sherpa-onnx-nemotron-speech-streaming-en-*`.
+    multilingual: bool,
 }
 
 /// Find a `*{stem}*` file in `dir` with an `.onnx` or `.ort` extension.
@@ -781,6 +832,42 @@ pub fn available_backends(models_dir: &Path) -> Vec<BackendSelection> {
         out.push(BackendSelection::Moonshine);
     }
     out
+}
+
+/// Known-content fragment of a shipped streaming-model test wav, keyed by
+/// file name. Used by the real-model tests to verify a transcription is
+/// actually about the expected speech without hard-coding one model's
+/// fixture: `None` for unknown wavs (callers then require only non-empty
+/// output).
+#[cfg(test)]
+pub(crate) fn test_wav_fragment(wav: &Path) -> Option<&'static str> {
+    match wav.file_name().and_then(|n| n.to_str()) {
+        // Legacy EN-model fixture ("After early nightfall the yellow lamps
+        // would light up ...").
+        Some("0.wav") => Some("yellow lamps"),
+        // Nemotron 3.5 fixture ("The tribal chief then called for the boy
+        // and presented him with fifty pieces of gold"). The Moonshine
+        // batch path garbles the opening words but keeps this span.
+        Some("en.wav") => Some("called for the boy"),
+        _ => None,
+    }
+}
+
+/// Assert `text` contains the known-content fragment of `wav` (falling
+/// back to a non-empty check for unknown wavs).
+#[cfg(test)]
+pub(crate) fn assert_test_wav_content(wav: &Path, text: &str, context: &str) {
+    match test_wav_fragment(wav) {
+        Some(fragment) => assert!(
+            text.to_lowercase().contains(fragment),
+            "{context}: expected {fragment:?} in {text:?}"
+        ),
+        None => assert!(
+            !text.trim().is_empty(),
+            "{context}: expected non-empty transcription of {:?}, got {text:?}",
+            wav.file_name().map(|n| n.to_string_lossy())
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1001,6 +1088,7 @@ mod tests {
         assert!(p
             .dir
             .ends_with("sherpa-onnx-nemotron-speech-streaming-en-0.6b"));
+        assert!(!p.multilingual);
         assert_eq!(file_name(p.encoder), "encoder.int8.onnx");
         assert_eq!(file_name(p.decoder), "decoder.int8.onnx");
         assert_eq!(file_name(p.joiner), "joiner.int8.onnx");
@@ -1013,6 +1101,42 @@ mod tests {
         file(&other, "joiner.int8.onnx");
         file(&other, "tokens.txt");
         assert!(Asr::find_nemotron(models2.path()).is_none());
+    }
+
+    #[test]
+    fn find_nemotron_prefers_multilingual_35_over_legacy_en() {
+        let models = models_dir();
+        let legacy = sub(
+            models.path(),
+            "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8",
+        );
+        file(&legacy, "encoder.int8.onnx");
+        file(&legacy, "decoder.int8.onnx");
+        file(&legacy, "joiner.int8.onnx");
+        file(&legacy, "tokens.txt");
+        let multilingual = sub(
+            models.path(),
+            "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
+        );
+        file(&multilingual, "encoder.int8.onnx");
+        file(&multilingual, "decoder.int8.onnx");
+        file(&multilingual, "joiner.int8.onnx");
+        file(&multilingual, "tokens.txt");
+
+        // Both complete: the multilingual 3.5 dir wins.
+        let p = Asr::find_nemotron(models.path()).expect("complete dir found");
+        assert!(p.multilingual);
+        assert!(p
+            .dir
+            .ends_with("sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"));
+
+        // The 3.5 dir goes incomplete (no joiner): the legacy dir is used.
+        fs::remove_file(multilingual.join("joiner.int8.onnx")).expect("remove joiner");
+        let p = Asr::find_nemotron(models.path()).expect("legacy dir found");
+        assert!(!p.multilingual);
+        assert!(p
+            .dir
+            .ends_with("sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8"));
     }
 
     #[test]
@@ -1287,7 +1411,14 @@ mod tests {
         // Use the test WAV shipped with whichever streaming model dir is
         // installed (both carry the same "After early nightfall..." file).
         let wav = if let Some(p) = Asr::find_nemotron(&models) {
-            p.dir.join("test_wavs/0.wav")
+            // The 3.5 model ships per-language wavs (en.wav, ...); older
+            // dirs ship 0.wav.
+            let en = p.dir.join("test_wavs/en.wav");
+            if en.is_file() {
+                en
+            } else {
+                p.dir.join("test_wavs/0.wav")
+            }
         } else if let Ok(p) = Asr::resolve_zipformer_paths(&models) {
             p.dir.join("test_wavs/0.wav")
         } else {
@@ -1321,10 +1452,7 @@ mod tests {
         assert!(saw_partial, "no live partial was produced while feeding");
 
         let final_text = session.commit();
-        assert!(
-            final_text.to_lowercase().contains("yellow lamps"),
-            "unexpected final: {final_text:?}"
-        );
+        assert_test_wav_content(&wav, &final_text, "unexpected final");
 
         // Commit resets the stream: committing again with no new audio
         // yields no text.
@@ -1335,10 +1463,7 @@ mod tests {
             session.feed(chunk);
         }
         let final_text2 = session.commit();
-        assert!(
-            final_text2.to_lowercase().contains("yellow lamps"),
-            "unexpected second final: {final_text2:?}"
-        );
+        assert_test_wav_content(&wav, &final_text2, "unexpected second final");
     }
 
     /// `--transcribe` may be handed a truncated or empty WAV. Input shorter
@@ -1404,7 +1529,14 @@ mod tests {
         // Use the test WAV shipped with whichever streaming model dir is
         // installed (both carry the same "After early nightfall..." file).
         let wav = if let Some(p) = Asr::find_nemotron(&models) {
-            p.dir.join("test_wavs/0.wav")
+            // The 3.5 model ships per-language wavs (en.wav, ...); older
+            // dirs ship 0.wav.
+            let en = p.dir.join("test_wavs/en.wav");
+            if en.is_file() {
+                en
+            } else {
+                p.dir.join("test_wavs/0.wav")
+            }
         } else if let Ok(p) = Asr::resolve_zipformer_paths(&models) {
             p.dir.join("test_wavs/0.wav")
         } else {
@@ -1438,11 +1570,7 @@ mod tests {
             elapsed > std::time::Duration::ZERO,
             "batch OnlineRecognizer path must actually run the model"
         );
-        let lower = text.to_lowercase();
-        assert!(
-            lower.contains("yellow lamps"),
-            "unexpected batch transcription: {text:?}"
-        );
+        assert_test_wav_content(&wav, &text, "unexpected batch transcription");
     }
 
     #[test]

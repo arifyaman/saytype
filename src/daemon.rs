@@ -99,17 +99,30 @@ pub enum EngineCmd {
         selection: BackendSelection,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Toggle the "press Enter after the deferred stop paste" option
+    /// (settings UI). The engine loop publishes it to [`SharedState`] (so
+    /// the D-Bus getter and every session's injector see it) and persists
+    /// it. No reply: the only failure mode is a failed persist, which is
+    /// logged, never fatal - same contract as the backend persist.
+    SetEnterAfterPaste(bool),
 }
 
 /// State shared between the D-Bus interface and the engine loop: the
-/// current backend selection (what `GetBackend` reports) and whether a
-/// session is recording (what `GetState` reports). The engine loop is the
-/// only writer; the D-Bus methods only read, so these getters never need
-/// an engine round-trip (and never block behind a long `stop()` drain).
+/// current backend selection (what `GetBackend` reports), whether a
+/// session is recording (what `GetState` reports), and the enter-after-
+/// paste option (what `GetEnterAfterPaste` reports and the injector reads
+/// at paste time). The engine loop is the only writer; the D-Bus methods
+/// only read, so these getters never need an engine round-trip (and never
+/// block behind a long `stop()` drain).
 #[derive(Debug)]
 pub struct SharedState {
     selection: Mutex<BackendSelection>,
     recording: AtomicBool,
+    /// `Arc` so the engine (and thus each session's injector task) shares
+    /// the one flag the D-Bus setter writes. The injector reads it when
+    /// the session's transcript is pasted, so a change mid-session applies
+    /// to that session's stop paste too.
+    enter_after_paste: Arc<AtomicBool>,
 }
 
 impl SharedState {
@@ -117,7 +130,13 @@ impl SharedState {
         Self {
             selection: Mutex::new(selection),
             recording: AtomicBool::new(false),
+            enter_after_paste: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A clone of the shared enter-after-paste flag (see the field doc).
+    pub fn enter_after_paste(&self) -> Arc<AtomicBool> {
+        self.enter_after_paste.clone()
     }
 }
 
@@ -252,6 +271,28 @@ impl Dictate {
         }
     }
 
+    /// Whether the Deferred-mode stop paste is followed by an Enter
+    /// keystroke (the settings UI's "press Enter after pasting" option).
+    async fn get_enter_after_paste(&self) -> bool {
+        self.state
+            .enter_after_paste
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the enter-after-paste option (settings UI). Takes effect
+    /// immediately - the injector reads the flag when the session's
+    /// transcript is pasted - and is persisted for the next daemon start.
+    /// Fire-and-forget: the only failure mode (a failed persist) is logged
+    /// by the engine loop, never an error to the caller.
+    async fn set_enter_after_paste(
+        &self,
+        value: bool,
+    ) -> std::result::Result<(), zbus::fdo::Error> {
+        self.cmd_tx
+            .send(EngineCmd::SetEnterAfterPaste(value))
+            .map_err(|_| zbus::fdo::Error::Failed("the engine loop is gone".into()))
+    }
+
     #[zbus(signal)]
     async fn state_changed(ctxt: &SignalContext<'_>, state: String) -> zbus::Result<()>;
 
@@ -332,6 +373,19 @@ async fn engine_loop(
                 }
                 let _ = reply.send(result.map(|()| ()).map_err(|e| format!("{e:#}")));
             }
+            EngineCmd::SetEnterAfterPaste(value) => {
+                state.enter_after_paste.store(value, Ordering::Relaxed);
+                match config::config_path() {
+                    Some(path) => {
+                        if let Err(e) = config::save_enter_after_paste(&path, value) {
+                            tracing::warn!("could not persist enter_after_paste to {path:?}: {e}");
+                        }
+                    }
+                    None => tracing::warn!(
+                        "no config path (HOME/XDG_CONFIG_HOME unset?); enter_after_paste was not persisted"
+                    ),
+                }
+            }
         }
     }
 }
@@ -346,6 +400,9 @@ pub struct Engine {
     /// How/when transcribed text reaches the target app (default
     /// `Deferred`; see [`TypingMode`]).
     typing_mode: TypingMode,
+    /// The shared enter-after-paste flag (see [`SharedState`]): read by
+    /// each session's injector task when it pastes the transcript.
+    enter_after_paste: Arc<AtomicBool>,
     session: Option<Session>,
 }
 
@@ -419,6 +476,7 @@ impl Engine {
         events: mpsc::UnboundedSender<EngineEvent>,
         selection: BackendSelection,
         typing_mode: TypingMode,
+        enter_after_paste: Arc<AtomicBool>,
     ) -> Result<Self> {
         crate::vad::check_model_file(&models_dir.join("silero_vad.onnx"))?;
         crate::asr::check_models_dir(models_dir)?;
@@ -443,6 +501,7 @@ impl Engine {
             asr: Arc::new(asr),
             events,
             typing_mode,
+            enter_after_paste,
             session: None,
         })
     }
@@ -538,7 +597,13 @@ impl Engine {
 
         let events = self.events.clone();
         let streaming = self.asr.is_streaming();
-        let inj_task = tokio::spawn(injector_task(out_rx, events, self.typing_mode, streaming));
+        let inj_task = tokio::spawn(injector_task(
+            out_rx,
+            events,
+            self.typing_mode,
+            streaming,
+            self.enter_after_paste.clone(),
+        ));
 
         self.session = Some(Session {
             capture,
@@ -886,6 +951,7 @@ async fn injector_task(
     events: mpsc::UnboundedSender<EngineEvent>,
     typing_mode: TypingMode,
     streaming: bool,
+    enter_after_paste: Arc<AtomicBool>,
 ) {
     let mut live = LiveTyping::new();
     let mut transcript = Transcript::new();
@@ -968,7 +1034,9 @@ async fn injector_task(
         // trailing speech before this task's senders are dropped), so
         // `display()` is pure committed text.
         let target = transcript.display();
-        if let Err(e) = injector::paste_text(&target).await {
+        if let Err(e) =
+            injector::paste_text(&target, enter_after_paste.load(Ordering::Relaxed)).await
+        {
             tracing::error!("deferred paste failed: {e}");
         }
     }
@@ -1003,73 +1071,165 @@ pub async fn run(
     models_dir: &Path,
     selection: BackendSelection,
     typing_mode: TypingMode,
+    enter_after_paste: bool,
 ) -> Result<()> {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<EngineEvent>();
-    let engine = Engine::load(models_dir, events_tx, selection, typing_mode).await?;
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
     // Shared with the engine loop: the current selection + the recording
     // flag the D-Bus getters (GetBackend/GetState) read without a
-    // round-trip.
+    // round-trip, plus the enter-after-paste option (seeded from the
+    // persisted config; the settings UI changes it live via
+    // SetEnterAfterPaste).
     let state = Arc::new(SharedState::new(selection));
+    state
+        .enter_after_paste()
+        .store(enter_after_paste, Ordering::Relaxed);
+    let engine = Engine::load(
+        models_dir,
+        events_tx,
+        selection,
+        typing_mode,
+        state.enter_after_paste(),
+    )
+    .await?;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
 
     // The engine loop owns the Engine and runs on this tokio runtime.
     tokio::spawn(engine_loop(engine, cmd_rx, state.clone()));
 
-    let conn = zbus::Connection::session()
-        .await
-        .context("connecting to session bus")?;
-    conn.request_name(BUS_NAME)
-        .await
-        .context("requesting bus name")?;
+    // Serve D-Bus under supervision. The session bus can be restarted
+    // underneath a running daemon (gnome-session-restart-dbus does exactly
+    // that when the GNOME session restarts the bus); when it is, this
+    // process's connection dies with the old bus and the well-known name
+    // vanishes with it - while the daemon itself stays perfectly healthy,
+    // so nothing external would ever bring the name back and every hotkey
+    // press fails with ServiceUnknown. So supervise the connection: probe
+    // the bus periodically and treat a failed signal emission as loss too.
+    // On loss, tear everything D-Bus down and re-establish: fresh
+    // connection, re-acquire the name, re-register the object. Events that
+    // arrive while the bus is down queue up in the unbounded channel and
+    // flush once the daemon is back on the bus.
+    loop {
+        match serve_dbus(&cmd_tx, &state, models_dir, &mut events_rx).await {
+            ServeOutcome::BusLost => {
+                tracing::warn!("session bus connection lost; re-registering in 2s");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            ServeOutcome::EngineGone => break,
+        }
+    }
+    Ok(())
+}
 
-    conn.object_server()
+/// What ended a [`serve_dbus`] registration: the bus went away (retry) or
+/// the engine is gone (shut down).
+enum ServeOutcome {
+    BusLost,
+    EngineGone,
+}
+
+/// One registration of the D-Bus service on the session bus: connect,
+/// acquire the name, register the object, and pump engine events onto the
+/// bus until the connection dies. Returns [`ServeOutcome::BusLost`] when
+/// the connection is gone (the periodic probe failed, or emitting a signal
+/// failed) and [`ServeOutcome::EngineGone`] when every event sender has
+/// been dropped.
+async fn serve_dbus(
+    cmd_tx: &mpsc::UnboundedSender<EngineCmd>,
+    state: &Arc<SharedState>,
+    models_dir: &Path,
+    events_rx: &mut mpsc::UnboundedReceiver<EngineEvent>,
+) -> ServeOutcome {
+    let conn = match zbus::Connection::session().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("connecting to session bus failed: {e}");
+            return ServeOutcome::BusLost;
+        }
+    };
+    if let Err(e) = conn.request_name(BUS_NAME).await {
+        tracing::warn!("requesting bus name failed: {e}");
+        return ServeOutcome::BusLost;
+    }
+    if let Err(e) = conn
+        .object_server()
         .at(
             OBJECT_PATH,
-            Dictate::new(cmd_tx, state, models_dir.to_path_buf()),
+            Dictate::new(cmd_tx.clone(), state.clone(), models_dir.to_path_buf()),
         )
         .await
-        .context("registering D-Bus interface")?;
-
-    let iface_ref = conn
+    {
+        tracing::warn!("registering D-Bus interface failed: {e}");
+        return ServeOutcome::BusLost;
+    }
+    let iface_ref = match conn
         .object_server()
         .interface::<_, Dictate>(OBJECT_PATH)
         .await
-        .context("getting interface ref for signal emission")?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("getting interface ref for signal emission failed: {e}");
+            return ServeOutcome::BusLost;
+        }
+    };
     let signal_ctx = iface_ref.signal_context().clone();
 
     tracing::info!("daemon ready, serving {BUS_NAME} at {OBJECT_PATH} ({INTERFACE_NAME})");
 
-    // Pump engine events onto the bus.
-    while let Some(event) = events_rx.recv().await {
-        match event {
-            EngineEvent::StateChanged(state) => {
-                if let Err(e) = Dictate::state_changed(&signal_ctx, state).await {
-                    tracing::error!("emitting StateChanged failed: {e}");
+    // Probe the bus every few seconds: a round-trip to the bus daemon
+    // itself. On a restarted bus the old connection is dead, so the call
+    // errors - or hangs, which the timeout turns into loss as well.
+    let mut probe = tokio::time::interval(Duration::from_secs(5));
+    probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            event = events_rx.recv() => {
+                let Some(event) = event else {
+                    return ServeOutcome::EngineGone;
+                };
+                if let Err(e) = emit_event(&signal_ctx, event).await {
+                    tracing::error!("emitting bus event failed: {e}");
+                    return ServeOutcome::BusLost;
                 }
             }
-            EngineEvent::PartialTranscribed(text) => {
-                if let Err(e) = Dictate::partial_transcribed(&signal_ctx, text).await {
-                    tracing::error!("emitting PartialTranscribed failed: {e}");
-                }
-            }
-            EngineEvent::SegmentTranscribed(text) => {
-                if let Err(e) = Dictate::segment_transcribed(&signal_ctx, text).await {
-                    tracing::error!("emitting SegmentTranscribed failed: {e}");
-                }
-            }
-            EngineEvent::TranscriptUpdated(text) => {
-                if let Err(e) = Dictate::transcript_updated(&signal_ctx, text).await {
-                    tracing::error!("emitting TranscriptUpdated failed: {e}");
-                }
-            }
-            EngineEvent::BackendChanged(backend) => {
-                if let Err(e) = Dictate::backend_changed(&signal_ctx, backend).await {
-                    tracing::error!("emitting BackendChanged failed: {e}");
+            _ = probe.tick() => {
+                let ping = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    conn.call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus.Peer"),
+                        "Ping",
+                        &(),
+                    ),
+                );
+                match ping.await {
+                    Ok(Ok(_)) => {}
+                    other => {
+                        tracing::warn!(
+                            "bus probe failed ({other:?}); treating the session bus as lost"
+                        );
+                        return ServeOutcome::BusLost;
+                    }
                 }
             }
         }
     }
-    Ok(())
+}
+
+/// Emit one engine event as its D-Bus signal.
+async fn emit_event(signal_ctx: &SignalContext<'_>, event: EngineEvent) -> zbus::Result<()> {
+    match event {
+        EngineEvent::StateChanged(state) => Dictate::state_changed(signal_ctx, state).await,
+        EngineEvent::PartialTranscribed(text) => {
+            Dictate::partial_transcribed(signal_ctx, text).await
+        }
+        EngineEvent::SegmentTranscribed(text) => {
+            Dictate::segment_transcribed(signal_ctx, text).await
+        }
+        EngineEvent::TranscriptUpdated(text) => Dictate::transcript_updated(signal_ctx, text).await,
+        EngineEvent::BackendChanged(backend) => Dictate::backend_changed(signal_ctx, backend).await,
+    }
 }
 
 #[cfg(test)]
@@ -1388,6 +1548,50 @@ mod tests {
         }
     }
 
+    /// The enter-after-paste option at the D-Bus surface: the getter
+    /// reads the shared flag, the setter forwards a `SetEnterAfterPaste`
+    /// command to the engine loop (which publishes it to the same flag and
+    /// persists it), and a dead engine loop is reported instead of
+    /// silently dropped.
+    #[tokio::test]
+    async fn enter_after_paste_getter_setter_contract() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<EngineCmd>();
+        let state = Arc::new(SharedState::new(BackendSelection::Auto));
+        let d = Dictate::new(tx, state.clone(), PathBuf::from("models"));
+
+        // Default is off, and the getter tracks whatever the engine loop
+        // publishes to the shared flag.
+        assert!(!d.get_enter_after_paste().await);
+        state.enter_after_paste().store(true, Ordering::Relaxed);
+        assert!(d.get_enter_after_paste().await);
+        state.enter_after_paste().store(false, Ordering::Relaxed);
+
+        // The setter forwards the value as a command...
+        d.set_enter_after_paste(true).await.expect("live engine");
+        match rx.recv().await.expect("a command") {
+            EngineCmd::SetEnterAfterPaste(true) => {}
+            other => panic!("unexpected command {other:?}"),
+        }
+        d.set_enter_after_paste(false).await.expect("live engine");
+        match rx.recv().await.expect("a command") {
+            EngineCmd::SetEnterAfterPaste(false) => {}
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        // ...and a dead engine loop surfaces as a D-Bus error, not a
+        // silent drop.
+        let (tx, rx) = mpsc::unbounded_channel::<EngineCmd>();
+        drop(rx);
+        let d = Dictate::new(tx, state, PathBuf::from("models"));
+        let err = d.set_enter_after_paste(true).await.unwrap_err();
+        match err {
+            zbus::fdo::Error::Failed(msg) => {
+                assert!(msg.contains("engine loop"), "unexpected message: {msg}")
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
     #[test]
     fn stable_target_multibyte_prefix_lands_on_char_boundary() {
         let mut live = LiveTyping::new();
@@ -1410,7 +1614,13 @@ mod tests {
     async fn deferred_injector_task_emits_the_documented_event_sequence() {
         let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let handle = tokio::spawn(injector_task(out_rx, ev_tx, TypingMode::Deferred, true));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::Deferred,
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         out_tx
             .send(InjectorInput::Asr(AsrOutput::Partial("hello world".into())))
@@ -1460,7 +1670,13 @@ mod tests {
     async fn deferred_injector_task_undoes_a_partial_erase_before_the_final() {
         let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let handle = tokio::spawn(injector_task(out_rx, ev_tx, TypingMode::Deferred, true));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::Deferred,
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         out_tx
             .send(InjectorInput::Asr(AsrOutput::Partial("hello world".into())))
@@ -1498,6 +1714,52 @@ mod tests {
         );
     }
 
+    /// The enter-after-paste flag is read at paste time, not captured at
+    /// session start: flipping it after the session is running still
+    /// changes what the stop paste does (the settings UI can be toggled
+    /// mid-session). The paste itself runs against faked clipboard/ydotool
+    /// tools on a sandboxed PATH, so nothing real is touched.
+    #[tokio::test]
+    async fn deferred_injector_task_reads_the_enter_flag_at_paste_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let log = d.join("ydotool.log");
+        make_fake_tool(d, "wl-copy", "#!/bin/sh\ncat > /dev/null\n");
+        make_fake_tool(d, "xclip", "#!/bin/sh\ncat > /dev/null\n");
+        make_fake_tool(
+            d,
+            "ydotool",
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", log.display()),
+        );
+        let _env = EnvPatch::new(d, true).await;
+
+        let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
+        let enter = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::Deferred,
+            true,
+            enter.clone(),
+        ));
+
+        out_tx
+            .send(InjectorInput::Asr(AsrOutput::Final("hello world".into())))
+            .await
+            .unwrap();
+        // Flip the option while the session is still running: the paste
+        // (which happens when out_tx drops) must see the new value.
+        enter.store(true, Ordering::Relaxed);
+        drop(out_tx);
+        handle.await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "key 29:1 47:1 47:0 29:0\nkey 28:1 28:0\n"
+        );
+    }
+
     /// The Live-mode (old mvp2 default) injector task, end to end, against a
     /// faked `ydotool` on a sandboxed PATH: pins the documented typing
     /// behavior - nothing is typed until a partial has survived
@@ -1524,7 +1786,13 @@ mod tests {
 
         let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let handle = tokio::spawn(injector_task(out_rx, ev_tx, TypingMode::Live, true));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::Live,
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         // 1: single partial - below the stability threshold, nothing typed.
         out_tx
@@ -1609,7 +1877,13 @@ mod tests {
 
         let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let handle = tokio::spawn(injector_task(out_rx, ev_tx, TypingMode::Live, true));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::Live,
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         // 1: single partial - below the stability threshold, nothing typed.
         out_tx
@@ -1684,7 +1958,13 @@ mod tests {
 
         let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let handle = tokio::spawn(injector_task(out_rx, ev_tx, TypingMode::Live, true));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::Live,
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         // 1: single partial - below the stability threshold, nothing typed.
         out_tx
@@ -1778,7 +2058,13 @@ mod tests {
 
         let (out_tx, out_rx) = mpsc::channel::<InjectorInput>(8);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let handle = tokio::spawn(injector_task(out_rx, ev_tx, TypingMode::FinalOnly, true));
+        let handle = tokio::spawn(injector_task(
+            out_rx,
+            ev_tx,
+            TypingMode::FinalOnly,
+            true,
+            Arc::new(AtomicBool::new(false)),
+        ));
 
         // Two identical partials: in Live mode the second one crosses the
         // stability threshold and gets typed; FinalOnly must not type.
@@ -1882,7 +2168,14 @@ mod tests {
         // Use the test WAV shipped with whichever streaming model dir is
         // installed (both carry the same "After early nightfall..." file).
         let wav = if let Some(p) = Asr::find_nemotron(&models) {
-            p.dir.join("test_wavs/0.wav")
+            // The 3.5 model ships per-language wavs (en.wav, ...); older
+            // dirs ship 0.wav.
+            let en = p.dir.join("test_wavs/en.wav");
+            if en.is_file() {
+                en
+            } else {
+                p.dir.join("test_wavs/0.wav")
+            }
         } else if let Ok(p) = Asr::resolve_zipformer_paths(&models) {
             p.dir.join("test_wavs/0.wav")
         } else {
@@ -1960,10 +2253,7 @@ mod tests {
             outputs.len()
         );
         assert_eq!(finals.len(), 1, "exactly one final expected: {finals:?}");
-        assert!(
-            finals[0].to_lowercase().contains("yellow lamps"),
-            "unexpected final: {finals:?}"
-        );
+        crate::asr::assert_test_wav_content(&wav, &finals[0], "unexpected final");
     }
 
     /// The batch pipeline (Moonshine path), end to end, on the real VAD +
@@ -1997,7 +2287,14 @@ mod tests {
         // Moonshine dir's own test WAV is 24 kHz and would garble the
         // 16 kHz-only VAD), same selection as the streaming pipeline test.
         let wav = if let Some(p) = Asr::find_nemotron(&models) {
-            p.dir.join("test_wavs/0.wav")
+            // The 3.5 model ships per-language wavs (en.wav, ...); older
+            // dirs ship 0.wav.
+            let en = p.dir.join("test_wavs/en.wav");
+            if en.is_file() {
+                en
+            } else {
+                p.dir.join("test_wavs/0.wav")
+            }
         } else if let Ok(p) = Asr::resolve_zipformer_paths(&models) {
             p.dir.join("test_wavs/0.wav")
         } else {
@@ -2045,10 +2342,7 @@ mod tests {
             }
         }
         assert_eq!(finals.len(), 1, "the WAV holds one utterance: {finals:?}");
-        assert!(
-            finals[0].to_lowercase().contains("yellow lamps"),
-            "unexpected final: {finals:?}"
-        );
+        crate::asr::assert_test_wav_content(&wav, &finals[0], "unexpected final");
     }
 
     /// Engine state-machine lifecycle, end to end: the documented
@@ -2088,6 +2382,7 @@ mod tests {
             events_tx,
             BackendSelection::Moonshine,
             TypingMode::Deferred,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         {
@@ -2186,7 +2481,15 @@ mod tests {
         let _env = EnvPatch::new(d, true).await;
 
         let (events_tx, _events_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let mut engine = match Engine::load(&models, events_tx, first, TypingMode::Deferred).await {
+        let mut engine = match Engine::load(
+            &models,
+            events_tx,
+            first,
+            TypingMode::Deferred,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        {
             Ok(e) => e,
             Err(_) => return, // models corrupt or unloadable in this env
         };
@@ -2283,6 +2586,7 @@ mod tests {
             events_tx,
             BackendSelection::Moonshine,
             TypingMode::Deferred,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         {

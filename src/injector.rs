@@ -63,31 +63,22 @@ pub async fn type_text(text: &str) -> io::Result<()> {
     .await
 }
 
-/// Insert `text` into whatever window has keyboard focus as a single paste
-/// (clipboard set + Ctrl+V), instead of `type_text`'s synthesized
-/// keystroke-per-character typing. Used for the one-shot injection at the
-/// end of a `Deferred`-mode session: a paste lands instantly, rather than
-/// visibly "typing itself out" character by character (which `type_text`
-/// does even called once with a whole sentence, since ydotool simulates
-/// real keystrokes) and without firing the target app's per-keystroke
-/// handlers for a block of text the user never watched arrive.
-pub async fn paste_text(text: &str) -> io::Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let start = std::time::Instant::now();
-    copy_to_clipboard(text).await?;
-    tracing::debug!("clipboard set in {:?}", start.elapsed());
-    // The session is normally stopped by a global hotkey (e.g.
-    // Ctrl+Alt+Shift+Z), and the paste fires ~100 ms later while those
-    // modifiers are still physically held - the target app would then see
-    // Ctrl+Alt+Shift+V instead of Ctrl+V and ignore it. Wait for release.
-    let waited = wait_for_modifiers_released(Duration::from_millis(1500)).await;
-    tracing::debug!("waited {:?} for modifier release", waited);
-    let paste_start = std::time::Instant::now();
-    with_timeout("ydotool key ctrl+v (29:1 47:1 47:0 29:0)", async {
+/// Delay between the paste keystroke and the optional follow-up Enter:
+/// the target app needs a moment to actually process the clipboard paste,
+/// or the Enter can land while the text is still being inserted (or get
+/// eaten as part of it). Short on purpose - the whole point of the option
+/// is flows like "paste a chat message and send it".
+const ENTER_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+/// Send one or more key chords through `ydotool key` (e.g. `["29:1",
+/// "47:1", "47:0", "29:0"]` for Ctrl+V), under the shared subprocess
+/// timeout.
+async fn ydotool_key(keys: &[&str]) -> io::Result<()> {
+    let what = format!("ydotool key {}", keys.join(" "));
+    with_timeout(&what, async {
         let output = tokio::process::Command::new("ydotool")
-            .args(["key", "29:1", "47:1", "47:0", "29:0"])
+            .arg("key")
+            .args(keys)
             .output()
             .await
             .map_err(|e| {
@@ -106,8 +97,42 @@ pub async fn paste_text(text: &str) -> io::Result<()> {
         }
         Ok(())
     })
-    .await?;
+    .await
+}
+
+/// Insert `text` into whatever window has keyboard focus as a single paste
+/// (clipboard set + Ctrl+V), instead of `type_text`'s synthesized
+/// keystroke-per-character typing. Used for the one-shot injection at the
+/// end of a `Deferred`-mode session: a paste lands instantly, rather than
+/// visibly "typing itself out" character by character (which `type_text`
+/// does even called once with a whole sentence, since ydotool simulates
+/// real keystrokes) and without firing the target app's per-keystroke
+/// handlers for a block of text the user never watched arrive.
+///
+/// With `enter_after`, a Return keystroke follows the paste (after
+/// [`ENTER_SETTLE_DELAY`]) - the settings UI's "press Enter after pasting"
+/// option, for flows that end in a submit (chat message, command line).
+pub async fn paste_text(text: &str, enter_after: bool) -> io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let start = std::time::Instant::now();
+    copy_to_clipboard(text).await?;
+    tracing::debug!("clipboard set in {:?}", start.elapsed());
+    // The session is normally stopped by a global hotkey (e.g.
+    // Ctrl+Alt+Shift+Z), and the paste fires ~100 ms later while those
+    // modifiers are still physically held - the target app would then see
+    // Ctrl+Alt+Shift+V instead of Ctrl+V and ignore it. Wait for release.
+    let waited = wait_for_modifiers_released(Duration::from_millis(1500)).await;
+    tracing::debug!("waited {:?} for modifier release", waited);
+    let paste_start = std::time::Instant::now();
+    ydotool_key(&["29:1", "47:1", "47:0", "29:0"]).await?;
     tracing::debug!("paste keystroke sent in {:?}", paste_start.elapsed());
+    if enter_after {
+        tokio::time::sleep(ENTER_SETTLE_DELAY).await;
+        ydotool_key(&["28:1", "28:0"]).await?;
+        tracing::debug!("enter keystroke sent after the paste");
+    }
     Ok(())
 }
 
@@ -450,7 +475,10 @@ mod tests {
         // A deferred session in which the user erased everything ends with
         // an empty transcript: the one-shot stop paste must succeed without
         // touching the clipboard or the focused app (no subprocess spawned).
-        assert!(paste_text("").await.is_ok());
+        // The enter-after-paste option must not change that: an empty paste
+        // is a no-op even when Enter would follow.
+        assert!(paste_text("", false).await.is_ok());
+        assert!(paste_text("", true).await.is_ok());
     }
 
     #[test]
@@ -623,7 +651,7 @@ mod tests {
             ),
         );
         let _env = EnvPatch::new(d, true).await;
-        paste_text("hello world").await.unwrap();
+        paste_text("hello world", false).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(d.join("wl-copy.log")).unwrap(),
             "hello world"
@@ -666,7 +694,7 @@ mod tests {
             ),
         );
         let _env = EnvPatch::new(d, false).await;
-        paste_text("hi there").await.unwrap();
+        paste_text("hi there", false).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(d.join("xclip.log")).unwrap(),
             "hi there"
@@ -701,8 +729,62 @@ mod tests {
         );
         let _env = EnvPatch::new(d, true).await;
         // Both attempts fail: the error is the last one tried (xclip).
-        let err = paste_text("x").await.unwrap_err();
+        let err = paste_text("x", false).await.unwrap_err();
         assert!(err.to_string().contains("xclip-fail"), "{err}");
         assert!(!d.join("ydotool.log").exists());
+    }
+
+    /// The "press Enter after pasting" option: with it on, the paste is
+    /// followed by a Return keystroke (keycode 28) as a second `ydotool
+    /// key` invocation; with it off (covered by the tests above, which
+    /// assert the exact log) there is none. The Enter must come strictly
+    /// after the paste keystroke, never before or instead of it.
+    #[tokio::test]
+    async fn paste_text_optionally_presses_enter_after_the_paste() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        make_fake_tool(
+            d,
+            "wl-copy",
+            &format!("#!/bin/sh\ncat > {}\n", d.join("wl-copy.log").display()),
+        );
+        make_fake_tool(
+            d,
+            "ydotool",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+                d.join("ydotool.log").display()
+            ),
+        );
+        let _env = EnvPatch::new(d, true).await;
+        paste_text("hello world", true).await.unwrap();
+        // Two separate invocations, in order: the paste chord, then Enter
+        // (one space-joined line each, like the daemon tests' fake).
+        assert_eq!(
+            std::fs::read_to_string(d.join("ydotool.log")).unwrap(),
+            "key 29:1 47:1 47:0 29:0\nkey 28:1 28:0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("wl-copy.log")).unwrap(),
+            "hello world"
+        );
+    }
+
+    /// A failing Enter keystroke after a successful paste is reported (the
+    /// caller logs it), not swallowed: the user asked for the submit and
+    /// it did not happen.
+    #[tokio::test]
+    async fn paste_text_reports_a_failing_enter_keystroke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        make_fake_tool(d, "wl-copy", "#!/bin/sh\ncat > /dev/null\n");
+        make_fake_tool(
+            d,
+            "ydotool",
+            "#!/bin/sh\n[ \"$1\" = key ] && [ \"$2\" = 28:1 ] && { echo enter-fail >&2; exit 1; }\nexit 0\n",
+        );
+        let _env = EnvPatch::new(d, true).await;
+        let err = paste_text("x", true).await.unwrap_err();
+        assert!(err.to_string().contains("enter-fail"), "{err}");
     }
 }
